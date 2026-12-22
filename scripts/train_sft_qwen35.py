@@ -157,9 +157,11 @@ def main() -> int:
     p.add_argument("--lora-alpha", type=int, default=64)
     p.add_argument("--save-every", type=int, default=200)
     p.add_argument("--load-in-4bit", action="store_true", help="Recommended on 15 GB T4 for max_seq_len=4096")
+    p.add_argument("--auto-resume", action="store_true", help="Resume from latest adapter_step_XXXX in --out-dir if present")
     p.add_argument("--seed", type=int, default=1337)
     args = p.parse_args()
 
+    import re
     import torch
 
     random.seed(args.seed)
@@ -168,12 +170,27 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    start_step = 0
+    resume_adapter = args.init_adapter or None
+    if args.auto_resume:
+        ckpts: list[tuple[int, Path]] = []
+        for child in out_dir.iterdir():
+            if child.is_dir():
+                m = re.fullmatch(r"adapter_step_(\d+)", child.name)
+                if m and (child / "adapter_config.json").exists():
+                    ckpts.append((int(m.group(1)), child))
+        if ckpts:
+            ckpts.sort(key=lambda x: x[0])
+            start_step, ckpt_path = ckpts[-1]
+            resume_adapter = str(ckpt_path)
+            print(f"[resume] Found checkpoint step={start_step} -> {resume_adapter}", flush=True)
+
     model, tok = load_qwen35_text_model(
         args.model,
         load_in_4bit=args.load_in_4bit,
         lora_r=args.lora_r,
         lora_alpha=args.lora_alpha,
-        init_adapter=args.init_adapter or None,
+        init_adapter=resume_adapter,
     )
     model.print_trainable_parameters()
 
@@ -225,10 +242,17 @@ def main() -> int:
 
     batches = _build_epoch_batches()
     b_idx = 0
+    # Fast-forward deterministic batch iterator if resuming from an earlier checkpoint
+    for _ in range(start_step * args.grad_accum):
+        if b_idx >= len(batches):
+            batches = _build_epoch_batches()
+            b_idx = 0
+        b_idx += 1
 
     model.train()
-    with metrics_path.open("w", encoding="utf-8") as mf:
-        for step in range(1, args.max_steps + 1):
+    metrics_mode = "a" if (start_step > 0 and metrics_path.exists()) else "w"
+    with metrics_path.open(metrics_mode, encoding="utf-8") as mf:
+        for step in range(start_step + 1, args.max_steps + 1):
             lr_now = _cosine_lr(step, args.max_steps, warmup, args.lr)
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
