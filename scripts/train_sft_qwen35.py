@@ -50,9 +50,14 @@ def encode_qwen35_sft_record(
     prompt_text, full_text = format_qwen35_messages_for_sft(tokenizer, msgs, enable_thinking=has_think)
     p_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
     f_ids = tokenizer.encode(full_text, add_special_tokens=False)
-    if len(f_ids) > max_seq_len or len(f_ids) <= len(p_ids) + 4:
+    # Guard against BPE edge-merging across prompt/assistant boundary
+    p_len = 0
+    limit = min(len(p_ids), len(f_ids))
+    while p_len < limit and p_ids[p_len] == f_ids[p_len]:
+        p_len += 1
+    if len(f_ids) > max_seq_len or len(f_ids) <= p_len + 4 or p_len == 0:
         return None
-    labels = [-100] * len(p_ids) + list(f_ids[len(p_ids) :])
+    labels = [-100] * p_len + list(f_ids[p_len:])
     return f_ids, labels
 
 
@@ -101,7 +106,11 @@ def load_qwen35_text_model(
         base.config.use_cache = False
 
     if load_in_4bit:
-        base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=True)
+        base = prepare_model_for_kbit_training(
+            base,
+            use_gradient_checkpointing=True,
+            gradient_checkpointing_kwargs={"use_reentrant": False},
+        )
     else:
         base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
@@ -185,6 +194,7 @@ def main() -> int:
     dev = next(model.parameters()).device
     use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda" and not use_bf16))
 
     t0 = time.perf_counter()
     metrics_path = out_dir / "sft_metrics.jsonl"
@@ -212,20 +222,24 @@ def main() -> int:
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=dev.type == "cuda"):
                     out = model(input_ids=inp_t, labels=lbl_t)
                     loss = out.loss / args.grad_accum
-                loss.backward()
+                scaler.scale(loss).backward()
                 acc_loss += float(loss.detach().item())
                 tok_count += len(ids)
                 del inp_t, lbl_t, out, loss
 
+            scaler.unscale_(opt)
             gnorm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
 
+            peak_mb = round(torch.cuda.max_memory_allocated() / 1e6, 1) if torch.cuda.is_available() else 0.0
             rec_m = {
                 "step": step,
                 "loss": round(acc_loss, 5),
                 "lr": lr_now,
                 "grad_norm": round(gnorm, 4),
                 "tokens": tok_count,
+                "peak_vram_mb": peak_mb,
                 "elapsed_sec": round(time.perf_counter() - t0, 1),
             }
             mf.write(json.dumps(rec_m) + "\n")
@@ -233,7 +247,7 @@ def main() -> int:
             if step == 1 or step % 10 == 0 or step == args.max_steps:
                 print(
                     f"[sft {step:04d}/{args.max_steps:04d}] loss={acc_loss:.4f} lr={lr_now:.2e} "
-                    f"gnorm={gnorm:.3f} toks={tok_count} t={rec_m['elapsed_sec']:.1f}s",
+                    f"gnorm={gnorm:.3f} toks={tok_count} vram={peak_mb:.0f}MB t={rec_m['elapsed_sec']:.1f}s",
                     flush=True,
                 )
 

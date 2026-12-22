@@ -120,15 +120,21 @@ def main() -> int:
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+    scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda" and not use_bf16))
 
+    # Separate priority pool (Cairn craft + multi-turn) so OPSD actively polishes multi-turn zero-stub habits
+    priority_pool = [r for r in pool if str(r.get("source", "")).startswith("cairn_") or len(r["messages"]) >= 4]
     t0 = time.perf_counter()
     metrics_path = out_dir / "opsd_metrics.jsonl"
 
     with metrics_path.open("w", encoding="utf-8") as mf:
         for step in range(1, args.steps + 1):
-            sample = random.choice(pool)
+            if priority_pool and random.random() < 0.25:
+                sample = random.choice(priority_pool)
+            else:
+                sample = random.choice(pool)
             student_msgs = sample["messages"][:-1]
-            reference_text = sample["messages"][-1]["content"]
+            reference_text = sample["messages"][-1]["content"][:7000]
             teacher_msgs = build_privileged_teacher_messages(student_msgs, reference_text)
 
             student_prompt = tok.apply_chat_template(
@@ -140,8 +146,10 @@ def main() -> int:
             s_p_ids = tok.encode(student_prompt, add_special_tokens=False)
             t_p_ids = tok.encode(teacher_prompt, add_special_tokens=False)
 
-            # 1. Batched on-policy rollout from student policy
+            # 1. Batched on-policy rollout from student policy (disable grad ckpt so KV/conv cache runs fast!)
             model.eval()
+            if hasattr(model, "gradient_checkpointing_disable"):
+                model.gradient_checkpointing_disable()
             if hasattr(model, "config"):
                 model.config.use_cache = True
             inp = torch.tensor([s_p_ids], dtype=torch.long, device=dev)
@@ -198,6 +206,8 @@ def main() -> int:
                 ans_starts.append(_find_answer_start_token_idx(tok, r_ids))
 
             # 3. Reflective OPSD update
+            if hasattr(model, "gradient_checkpointing_enable"):
+                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
             model.train()
             if hasattr(model, "config"):
                 model.config.use_cache = False
@@ -224,14 +234,16 @@ def main() -> int:
                     act_m,
                     verifier_weights=vw,
                 )
-                (loss_i / n_r).backward()
+                scaler.scale(loss_i / n_r).backward()
                 tot_loss += m_i["loss"] / n_r
                 tot_kl += m_i["rev_kl"] / n_r
                 tot_adv += m_i["mean_abs_adv"] / n_r
                 del new_lp, loss_i
 
+            scaler.unscale_(opt)
             gnorm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
 
             rec = {
                 "step": step,
