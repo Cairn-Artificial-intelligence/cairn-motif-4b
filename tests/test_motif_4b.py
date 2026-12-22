@@ -117,8 +117,8 @@ def test_qwen35_template_sft_alignment_and_zero_truncation():
 
 def test_dataset_builder_quotas_filtering_dedup_and_contamination():
     quotas = compute_source_quotas(10000)
-    assert quotas["mot_code_think"] == 4500
-    assert quotas["openthoughts3_think"] == 3000
+    assert quotas["kodcode_r1_verified_think"] == 4500
+    assert quotas["nemotron_r1_think"] == 3000
     assert quotas["cairn_identity_craft"] >= 200
 
     spec = SourceSpec(name="test_code", dataset_id="test", config=None, split="train", weight=1.0, require_think=True)

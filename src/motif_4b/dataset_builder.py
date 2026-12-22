@@ -32,44 +32,46 @@ class SourceSpec:
     require_think: bool = True
     lang_filter: str | None = None
     messages_key: str = "messages"
+    require_correct_col: str | None = None
 
 
 DEFAULT_SOURCES: tuple[SourceSpec, ...] = (
-    # --- 75% Frontier-Teacher <think> Code & Reasoning ---
+    # --- 75% Frontier-Teacher <think> Code & Reasoning (all verified <=4K-tok rich!) ---
     SourceSpec(
-        name="mot_code_think",
-        dataset_id="open-r1/Mixture-of-Thoughts",
-        config="code",
+        name="kodcode_r1_verified_think",
+        dataset_id="KodCode/KodCode-V1-SFT-R1",
+        config=None,
         split="train",
         weight=0.45,
         require_think=True,
-        messages_key="messages",
+        messages_key="conversations",
+        require_correct_col="r1_correctness",
     ),
     SourceSpec(
-        name="openthoughts3_think",
+        name="nemotron_r1_think",
         dataset_id="HuggingFaceTB/smoltalk2",
-        config="SFT",
-        split="OpenThoughts3_1.2M_think",
+        config="Mid",
+        split="Llama_Nemotron_Post_Training_Dataset_reasoning_r1",
         weight=0.30,
         require_think=True,
         messages_key="messages",
     ),
-    # --- 25% Anti-Amnesia Multi-Turn + RU/EN + Cairn Identity ---
+    # --- 25% Anti-Amnesia Multi-Turn + Multilingual/RU + Cairn Identity ---
     SourceSpec(
         name="smoltalk2_multiturn_if_think",
         dataset_id="HuggingFaceTB/smoltalk2",
         config="SFT",
         split="multi_turn_reasoning_if_think",
-        weight=0.12,
+        weight=0.10,
         require_think=True,
         messages_key="messages",
     ),
     SourceSpec(
-        name="smoltalk2_aya_multilingual_think",
+        name="smoltalk2_multilingual8_think",
         dataset_id="HuggingFaceTB/smoltalk2",
         config="SFT",
-        split="aya_dataset_Qwen3_32B_think",
-        weight=0.06,
+        split="smoltalk_multilingual8_Qwen3_32B_think",
+        weight=0.07,
         require_think=True,
         messages_key="messages",
     ),
@@ -78,12 +80,12 @@ DEFAULT_SOURCES: tuple[SourceSpec, ...] = (
         dataset_id="Vikhrmodels/GrandMaster-PRO-MAX",
         config=None,
         split="train",
-        weight=0.04,
+        weight=0.05,
         require_think=False,
         lang_filter="ru",
         messages_key="conversation",
     ),
-    # Remaining ~0.03 reserved for Cairn Identity + Anti-Stub Interactive Craft Pack (oversampled gently)
+    # Remaining ~0.03 reserved for Cairn Identity + Anti-Stub Interactive Craft Pack
 )
 
 
@@ -124,6 +126,12 @@ def extract_and_filter_rows(
         if len(accepted) >= quota:
             break
         stats["scanned"] += 1
+
+        if spec.require_correct_col is not None:
+            cv = row.get(spec.require_correct_col)
+            if cv not in (True, "True", "true", 1):
+                stats["rejected_other"] += 1
+                continue
 
         if spec.lang_filter is not None:
             pl = str(row.get("prompt_lang") or "").lower()

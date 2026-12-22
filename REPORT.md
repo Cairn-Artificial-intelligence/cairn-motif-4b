@@ -14,11 +14,11 @@
 ## 2. Live-Verified 75 / 25 Open `<think>` Corpus
 | Share | Source | Config / Split | Role |
 |---:|---|---|---|
-| 45% | `open-r1/Mixture-of-Thoughts` | `code/train` | Frontier DeepSeek-R1 `<think>` coding traces (filtered `<= 3800` tok) |
-| 30% | `HuggingFaceTB/smoltalk2` | `SFT/OpenThoughts3_1.2M_think` | Broad STEM / algorithmic `<think>` reasoning |
-| 12% | `HuggingFaceTB/smoltalk2` | `SFT/multi_turn_reasoning_if_think` | Multi-turn instruction-following with `<think>` |
-| 6% | `HuggingFaceTB/smoltalk2` | `SFT/aya_dataset_Qwen3_32B_think` | Multilingual `<think>` distilled from Qwen3-32B |
-| 4% | `Vikhrmodels/GrandMaster-PRO-MAX` | `train` (`prompt_lang=ru`) | Native Russian multi-turn dialogue fluency |
+| 45% | `KodCode/KodCode-V1-SFT-R1` | `train` (`r1_correctness=True`) | Unit-test-verified DeepSeek-R1 `<think>` coding traces (`60%` `<= 4K` tok) |
+| 30% | `HuggingFaceTB/smoltalk2` | `Mid/Llama_Nemotron_Post_Training_Dataset_reasoning_r1` | DeepSeek-R1 STEM/code/math `<think>` (median `~2.1K` tok) |
+| 10% | `HuggingFaceTB/smoltalk2` | `SFT/multi_turn_reasoning_if_think` | Multi-turn instruction-following with `<think>` |
+| 7% | `HuggingFaceTB/smoltalk2` | `SFT/smoltalk_multilingual8_Qwen3_32B_think` | 8-language (incl. Russian) `<think>` distilled from Qwen3-32B |
+| 5% | `Vikhrmodels/GrandMaster-PRO-MAX` | `train` (`prompt_lang=ru`) | Native Russian multi-turn dialogue fluency |
 | 3% | `cairn_identity_craft` | Curated RU+EN pack | Cairn AI identity, honesty, and zero-stub multi-turn code preservation |
 
 ## 3. Training & Verification Roadmap

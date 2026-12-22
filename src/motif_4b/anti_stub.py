@@ -80,8 +80,14 @@ class StubAuditResult:
 
 
 def parse_think_response(text: str) -> ThinkParseResult:
-    """Split an assistant response into `<think>...</think>` thought and final answer."""
+    """Split an assistant response into `<think>...</think>` thought and final answer.
+
+    Also normalizes Bespoke-Stratos `<|begin_of_thought|>...<|end_of_thought|>` / `<|begin_of_solution|>` tags.
+    """
     raw = text or ""
+    if "<|begin_of_thought|>" in raw and "<|end_of_thought|>" in raw:
+        raw = raw.replace("<|begin_of_thought|>", "<think>").replace("<|end_of_thought|>", "</think>")
+        raw = raw.replace("<|begin_of_solution|>", "").replace("<|end_of_solution|>", "")
     has_open = "<think>" in raw
     has_close = "</think>" in raw
     if has_open and has_close:
@@ -178,7 +184,7 @@ def validate_training_conversation(
     cleaned: list[dict[str, str]] = []
     total_chars = 0
     for m in messages:
-        role = str(m.get("role", "")).strip().lower()
+        role = str(m.get("role") or m.get("from") or "").strip().lower()
         if role in ("human", "user"):
             role = "user"
         elif role in ("gpt", "assistant", "model"):
