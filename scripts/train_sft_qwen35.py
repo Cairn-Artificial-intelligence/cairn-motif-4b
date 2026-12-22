@@ -32,6 +32,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from motif_4b.anti_stub import format_qwen35_messages_for_sft
+from motif_4b.chunked_loss import chunked_sft_loss_and_backward
 
 
 def encode_qwen35_sft_record(
@@ -189,7 +190,16 @@ def main() -> int:
         raise RuntimeError("Zero encoded SFT samples! Increase --max-seq-len or inspect dataset.")
 
     trainable = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+    if args.load_in_4bit:
+        try:
+            import bitsandbytes as bnb
+
+            opt = bnb.optim.PagedAdamW8bit(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+            print("[opt] Using bitsandbytes PagedAdamW8bit for T4 VRAM safety.", flush=True)
+        except Exception:
+            opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+    else:
+        opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
     warmup = max(10, int(args.max_steps * 0.06))
     dev = next(model.parameters()).device
     use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
@@ -219,13 +229,17 @@ def main() -> int:
                 idx += 1
                 inp_t = torch.tensor([ids], dtype=torch.long, device=dev)
                 lbl_t = torch.tensor([lbl], dtype=torch.long, device=dev)
-                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=dev.type == "cuda"):
-                    out = model(input_ids=inp_t, labels=lbl_t)
-                    loss = out.loss / args.grad_accum
-                scaler.scale(loss).backward()
-                acc_loss += float(loss.detach().item())
+                acc_loss += chunked_sft_loss_and_backward(
+                    model,
+                    inp_t,
+                    lbl_t,
+                    grad_accum=args.grad_accum,
+                    chunk_size=256,
+                    amp_dtype=amp_dtype,
+                    scaler=scaler,
+                )
                 tok_count += len(ids)
-                del inp_t, lbl_t, out, loss
+                del inp_t, lbl_t
 
             scaler.unscale_(opt)
             gnorm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())

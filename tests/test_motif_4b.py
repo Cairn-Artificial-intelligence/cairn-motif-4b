@@ -246,3 +246,82 @@ def test_blind_eval_suite_discriminates_pass_vs_v1_failures():
     )
     assert bad_flappy["passed"] is False
     assert bad_flappy["stub_clean"] is False
+
+
+def test_chunked_sft_and_opsd_exact_gradient_equivalence():
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    from motif_4b.chunked_loss import (
+        chunked_opsd_loss_and_backward,
+        chunked_sft_loss_and_backward,
+        chunked_token_logprobs_no_grad,
+    )
+
+    class _TinyBackbone(nn.Module):
+        def __init__(self, vocab: int, dim: int):
+            super().__init__()
+            self.emb = nn.Embedding(vocab, dim)
+            self.proj = nn.Linear(dim, dim)
+
+        def forward(self, input_ids, use_cache=False):
+            return (torch.tanh(self.proj(self.emb(input_ids))),)
+
+    class _TinyCausalLM(nn.Module):
+        def __init__(self, vocab: int = 37, dim: int = 16):
+            super().__init__()
+            self.model = _TinyBackbone(vocab, dim)
+            self.lm_head = nn.Linear(dim, vocab, bias=False)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(self, input_ids):
+            h = self.model(input_ids)[0]
+            return self.lm_head(h)
+
+    torch.manual_seed(42)
+    m_ref = _TinyCausalLM()
+    m_chk = _TinyCausalLM()
+    m_chk.load_state_dict(m_ref.state_dict())
+
+    ids = torch.randint(0, 37, (1, 19))
+    lbl = ids.clone()
+    lbl[:, :6] = -100  # mask prompt tokens
+
+    # 1) Exact SFT CE equivalence (chunk_size=4 over 13 active tokens)
+    logits_ref = m_ref(ids)[:, :-1, :]
+    loss_ref = F.cross_entropy(logits_ref.reshape(-1, 37), lbl[:, 1:].reshape(-1), ignore_index=-100) / 2.0
+    loss_ref.backward()
+
+    loss_chk = chunked_sft_loss_and_backward(m_chk, ids, lbl, grad_accum=2, chunk_size=4)
+    assert abs(loss_chk - float(loss_ref.item())) < 1e-6
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_chk.named_parameters()):
+        assert n1 == n2
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch on {n1}"
+
+    # 2) Exact OPSD chunked logprobs + backward equivalence
+    m_ref.zero_grad()
+    m_chk.zero_grad()
+    p_ids = ids[0, :6].tolist()
+    r_ids = ids[0, 6:].tolist()
+    old_lp = chunked_token_logprobs_no_grad(m_chk, p_ids, r_ids, chunk_size=4)
+    t_lp = old_lp + torch.linspace(-0.4, 0.5, len(r_ids))
+    act_m = torch.tensor([1.0 if i % 2 == 0 else 0.0 for i in range(len(r_ids))])
+
+    # Reference full-logits OPSD
+    full = torch.tensor([p_ids + r_ids], dtype=torch.long)
+    s_logits = m_ref(full)[0, 5 : 5 + len(r_ids), :]
+    s_lp = torch.log_softmax(s_logits, dim=-1).gather(1, full[0, 6:].unsqueeze(1)).squeeze(1)
+    l_ref_opsd, _ = compute_opsd_loss(
+        s_lp.unsqueeze(0), old_lp.unsqueeze(0), t_lp.unsqueeze(0), act_m.unsqueeze(0), verifier_weights=torch.tensor([1.25])
+    )
+    (l_ref_opsd * 0.5).backward()
+
+    m_opsd = chunked_opsd_loss_and_backward(
+        m_chk, p_ids, r_ids, old_lp, t_lp, act_m, verifier_weight=1.25, loss_scale=0.5, chunk_size=4
+    )
+    assert abs(m_opsd["loss"] - float(l_ref_opsd.item())) < 1e-6
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_chk.named_parameters()):
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"OPSD grad mismatch on {n1}"

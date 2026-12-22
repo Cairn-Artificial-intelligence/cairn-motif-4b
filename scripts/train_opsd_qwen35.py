@@ -29,10 +29,10 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from motif_4b.anti_stub import audit_code_stubs, parse_think_response
+from motif_4b.chunked_loss import chunked_opsd_loss_and_backward, chunked_token_logprobs_no_grad
 from motif_4b.opsd import (
     build_privileged_teacher_messages,
     build_reflective_opsd_mask,
-    compute_opsd_loss,
 )
 from train_sft_qwen35 import load_qwen35_text_model
 
@@ -119,7 +119,15 @@ def main() -> int:
         raise RuntimeError("Empty OPSD training pool.")
 
     trainable = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+    if args.load_in_4bit:
+        try:
+            import bitsandbytes as bnb
+
+            opt = bnb.optim.PagedAdamW8bit(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+        except Exception:
+            opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+    else:
+        opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
     scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda" and not use_bf16))
 
     # Separate priority pool (Cairn craft + multi-turn) so OPSD actively polishes multi-turn zero-stub habits
@@ -194,18 +202,18 @@ def main() -> int:
             if not rollouts:
                 continue
 
-            # 2. Compute old student logprobs + privileged teacher logprobs (no-grad)
+            # 2. Compute old student logprobs + privileged teacher logprobs (no-grad, chunked LM-head!)
             old_lps: list[Any] = []
             teacher_lps: list[Any] = []
             ans_starts: list[int] = []
             for r_ids in rollouts:
-                old_lp = _forward_token_logprobs(model, s_p_ids, r_ids, requires_grad=False, amp_dtype=amp_dtype)
-                t_lp = _forward_token_logprobs(model, t_p_ids, r_ids, requires_grad=False, amp_dtype=amp_dtype)
+                old_lp = chunked_token_logprobs_no_grad(model, s_p_ids, r_ids, chunk_size=256, amp_dtype=amp_dtype)
+                t_lp = chunked_token_logprobs_no_grad(model, t_p_ids, r_ids, chunk_size=256, amp_dtype=amp_dtype)
                 old_lps.append(old_lp.detach())
                 teacher_lps.append(t_lp.detach())
                 ans_starts.append(_find_answer_start_token_idx(tok, r_ids))
 
-            # 3. Reflective OPSD update
+            # 3. Reflective OPSD update (chunked LM-head backward -> ~250 MiB peak logits!)
             if hasattr(model, "gradient_checkpointing_enable"):
                 model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
             model.train()
@@ -215,7 +223,6 @@ def main() -> int:
             tot_loss, tot_kl, tot_adv = 0.0, 0.0, 0.0
             n_r = len(rollouts)
             for i, r_ids in enumerate(rollouts):
-                new_lp = _forward_token_logprobs(model, s_p_ids, r_ids, requires_grad=True, amp_dtype=amp_dtype)
                 old_lp_b = old_lps[i].unsqueeze(0)
                 t_lp_b = teacher_lps[i].unsqueeze(0)
                 resp_m = torch.ones_like(old_lp_b)
@@ -226,19 +233,22 @@ def main() -> int:
                     answer_start_indices=[ans_starts[i]],
                     think_keep_quantile=args.think_keep_quantile,
                 )
-                vw = torch.tensor([ver_weights[i]], dtype=torch.float32, device=new_lp.device)
-                loss_i, m_i = compute_opsd_loss(
-                    new_lp.unsqueeze(0),
-                    old_lp_b,
-                    t_lp_b,
-                    act_m,
-                    verifier_weights=vw,
+                m_i = chunked_opsd_loss_and_backward(
+                    model,
+                    s_p_ids,
+                    r_ids,
+                    old_lps[i],
+                    teacher_lps[i],
+                    act_m[0],
+                    verifier_weight=ver_weights[i],
+                    loss_scale=1.0 / n_r,
+                    chunk_size=256,
+                    amp_dtype=amp_dtype,
+                    scaler=scaler,
                 )
-                scaler.scale(loss_i / n_r).backward()
                 tot_loss += m_i["loss"] / n_r
                 tot_kl += m_i["rev_kl"] / n_r
                 tot_adv += m_i["mean_abs_adv"] / n_r
-                del new_lp, loss_i
 
             scaler.unscale_(opt)
             gnorm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
