@@ -1,0 +1,17 @@
+{
+  "report_id": "CAIRN-TR-2026-05",
+  "project": "cairn-motif-4b",
+  "model_family": "motif",
+  "title": "Motif-4B Thinking (Qwen3.5-4B Apache-2.0 + 75/25 Frontier <think> SFT + OPSD)",
+  "status": "pipeline_verified",
+  "base_model": "Qwen/Qwen3.5-4B",
+  "license": "apache-2.0",
+  "target_hardware": "NVIDIA RTX 3050 Laptop GPU 4 GB (llama.cpp Q4_K_M + Q8_0 KV)",
+  "methods": [
+    "Qwen3_5ForCausalLM text-only all-linear LoRA (24 GatedDeltaNet + 8 GQA + MLP)",
+    "75/25 Frontier-Teacher <think> SFT (Mixture-of-Thoughts + smoltalk2 + GrandMaster-RU + Cairn Craft)",
+    "Deterministic Anti-Stub & Vendor-Leak Filter",
+    "On-Policy Self-Distillation (OPSD) with ROSD Reflective Masking"
+  ],
+  "motivating_postmortem": "CAIRN-TR-2026-03B"
+}

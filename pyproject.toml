@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cairn-motif-4b"
+version = "0.1.0"
+description = "Cairn Motif-4B Thinking (Qwen3.5-4B Apache-2.0): Frontier-Teacher <think> SFT, OPSD, and Verifiable RLVR"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "datasets>=3.0.0",
+    "huggingface_hub>=0.27.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

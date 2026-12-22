@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+runs/
+data/
+artifacts/
+*.gguf
+*.safetensors
+*.tar.gz
+.kaggle_runs/

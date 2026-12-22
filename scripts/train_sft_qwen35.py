@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Stage 1: Frontier-Teacher `<think>` SFT for Cairn Motif-4B (`Qwen/Qwen3.5-4B`, Apache-2.0).
+
+Key architecture-verified engineering rules for `Qwen/Qwen3.5-4B`:
+1. Loads text-only `AutoModelForCausalLM` (`Qwen3_5ForCausalLM`) so the 27-layer vision tower
+   does not consume GPU VRAM during text/code/reasoning post-training.
+2. Uses `target_modules="all-linear"` (LoRA r=32/64, alpha=64/128) to adapt ALL 24 GatedDeltaNet
+   `linear_attention` blocks AND all 8 `full_attention` GQA blocks AND SwiGLU MLPs.
+3. Exact assistant-only cross-entropy loss using `Qwen/Qwen3.5-4B`'s native `chat_template.jinja`
+   (trains on complete `<think>\n...\n</think>\n\n<answer><|im_end|>`, skips any example that would
+   truncate `</think>` beyond `--max-seq-len`).
+4. Optional `--load-in-4bit` (NF4 QLoRA for 15 GB T4 at `max_seq_len=4096`) or native bf16/fp16.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import os
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from motif_4b.anti_stub import format_qwen35_messages_for_sft
+
+
+def encode_qwen35_sft_record(
+    tokenizer: Any,
+    record: dict[str, Any],
+    max_seq_len: int,
+) -> tuple[list[int], list[int]] | None:
+    """Encode a validated conversation into `(input_ids, labels)` with prompt masked as `-100`.
+
+    Strictly rejects examples whose length exceeds `max_seq_len` so we NEVER slice inside `</think>`.
+    """
+    msgs = record.get("messages")
+    if not isinstance(msgs, list) or len(msgs) < 2:
+        return None
+    has_think = bool(record.get("has_think", True))
+    prompt_text, full_text = format_qwen35_messages_for_sft(tokenizer, msgs, enable_thinking=has_think)
+    p_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
+    f_ids = tokenizer.encode(full_text, add_special_tokens=False)
+    if len(f_ids) > max_seq_len or len(f_ids) <= len(p_ids) + 4:
+        return None
+    labels = [-100] * len(p_ids) + list(f_ids[len(p_ids) :])
+    return f_ids, labels
+
+
+def load_qwen35_text_model(
+    model_id: str,
+    *,
+    load_in_4bit: bool = False,
+    lora_r: int = 32,
+    lora_alpha: int = 64,
+    init_adapter: str | None = None,
+) -> tuple[Any, Any]:
+    """Load text-only `Qwen/Qwen3.5-4B` (`AutoModelForCausalLM`) + `all-linear` LoRA adapter."""
+    import torch
+    from peft import LoraConfig, PeftModel, TaskType, get_peft_model, prepare_model_for_kbit_training
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+    tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+    model_kwargs: dict[str, Any] = {
+        "device_map": "auto",
+        "trust_remote_code": True,
+        "low_cpu_mem_usage": True,
+    }
+    if load_in_4bit:
+        model_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+    else:
+        model_kwargs["torch_dtype"] = compute_dtype
+
+    base = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
+    if hasattr(base, "config"):
+        base.config.use_cache = False
+
+    if load_in_4bit:
+        base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=True)
+    else:
+        base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    if init_adapter:
+        model = PeftModel.from_pretrained(base, init_adapter, is_trainable=True)
+    else:
+        lora_cfg = LoraConfig(
+            r=lora_r,
+            lora_alpha=lora_alpha,
+            lora_dropout=0.05,
+            bias="none",
+            task_type=TaskType.CAUSAL_LM,
+            target_modules="all-linear",
+        )
+        model = get_peft_model(base, lora_cfg)
+
+    for p in model.parameters():
+        if p.requires_grad and p.dtype != torch.float32:
+            p.data = p.data.float()
+    return model, tok
+
+
+def _cosine_lr(step: int, total_steps: int, warmup_steps: int, base_lr: float, min_ratio: float = 0.1) -> float:
+    if step <= warmup_steps:
+        return base_lr * max(step, 1) / max(warmup_steps, 1)
+    prog = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
+    return base_lr * (min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog)))
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Stage 1 Frontier-Teacher <think> SFT on Qwen/Qwen3.5-4B")
+    p.add_argument("--model", default="Qwen/Qwen3.5-4B")
+    p.add_argument("--train-jsonl", required=True, help="JSONL produced by scripts/build_thinking_dataset.py")
+    p.add_argument("--val-jsonl", default="", help="Optional validation JSONL for perplexity logging")
+    p.add_argument("--out-dir", default="runs/motif_4b_sft")
+    p.add_argument("--init-adapter", default="")
+    p.add_argument("--max-seq-len", type=int, default=4096)
+    p.add_argument("--max-steps", type=int, default=600)
+    p.add_argument("--grad-accum", type=int, default=8)
+    p.add_argument("--lr", type=float, default=1.2e-4)
+    p.add_argument("--lora-r", type=int, default=32)
+    p.add_argument("--lora-alpha", type=int, default=64)
+    p.add_argument("--save-every", type=int, default=200)
+    p.add_argument("--load-in-4bit", action="store_true", help="Recommended on 15 GB T4 for max_seq_len=4096")
+    p.add_argument("--seed", type=int, default=1337)
+    args = p.parse_args()
+
+    import torch
+
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    model, tok = load_qwen35_text_model(
+        args.model,
+        load_in_4bit=args.load_in_4bit,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        init_adapter=args.init_adapter or None,
+    )
+    model.print_trainable_parameters()
+
+    raw_train = [json.loads(ln) for ln in Path(args.train_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    encoded: list[tuple[list[int], list[int]]] = []
+    skipped = 0
+    for rec in raw_train:
+        enc = encode_qwen35_sft_record(tok, rec, args.max_seq_len)
+        if enc is None:
+            skipped += 1
+        else:
+            encoded.append(enc)
+    print(f"[sft] Encoded {len(encoded)}/{len(raw_train)} zero-truncation <think> sequences (skipped={skipped} > {args.max_seq_len} tok)", flush=True)
+    if not encoded:
+        raise RuntimeError("Zero encoded SFT samples! Increase --max-seq-len or inspect dataset.")
+
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+    warmup = max(10, int(args.max_steps * 0.06))
+    dev = next(model.parameters()).device
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+    t0 = time.perf_counter()
+    metrics_path = out_dir / "sft_metrics.jsonl"
+    idx = 0
+    random.shuffle(encoded)
+
+    model.train()
+    with metrics_path.open("w", encoding="utf-8") as mf:
+        for step in range(1, args.max_steps + 1):
+            lr_now = _cosine_lr(step, args.max_steps, warmup, args.lr)
+            for pg in opt.param_groups:
+                pg["lr"] = lr_now
+
+            opt.zero_grad(set_to_none=True)
+            acc_loss = 0.0
+            tok_count = 0
+            for _ in range(args.grad_accum):
+                if idx >= len(encoded):
+                    random.shuffle(encoded)
+                    idx = 0
+                ids, lbl = encoded[idx]
+                idx += 1
+                inp_t = torch.tensor([ids], dtype=torch.long, device=dev)
+                lbl_t = torch.tensor([lbl], dtype=torch.long, device=dev)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=dev.type == "cuda"):
+                    out = model(input_ids=inp_t, labels=lbl_t)
+                    loss = out.loss / args.grad_accum
+                loss.backward()
+                acc_loss += float(loss.detach().item())
+                tok_count += len(ids)
+                del inp_t, lbl_t, out, loss
+
+            gnorm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
+            opt.step()
+
+            rec_m = {
+                "step": step,
+                "loss": round(acc_loss, 5),
+                "lr": lr_now,
+                "grad_norm": round(gnorm, 4),
+                "tokens": tok_count,
+                "elapsed_sec": round(time.perf_counter() - t0, 1),
+            }
+            mf.write(json.dumps(rec_m) + "\n")
+            mf.flush()
+            if step == 1 or step % 10 == 0 or step == args.max_steps:
+                print(
+                    f"[sft {step:04d}/{args.max_steps:04d}] loss={acc_loss:.4f} lr={lr_now:.2e} "
+                    f"gnorm={gnorm:.3f} toks={tok_count} t={rec_m['elapsed_sec']:.1f}s",
+                    flush=True,
+                )
+
+            if step % args.save_every == 0 or step == args.max_steps:
+                ckpt = out_dir / f"adapter_step_{step:04d}"
+                model.save_pretrained(ckpt)
+                tok.save_pretrained(ckpt)
+                print(f"[save] Checkpoint -> {ckpt}", flush=True)
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+    final_dir = out_dir / "adapter_final"
+    model.save_pretrained(final_dir)
+    tok.save_pretrained(final_dir)
+    print(f"[done] Saved Motif-4B Stage 1 Thinking SFT adapter -> {final_dir}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
