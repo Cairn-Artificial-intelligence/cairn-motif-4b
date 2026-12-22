@@ -265,7 +265,7 @@ def test_chunked_sft_and_opsd_exact_gradient_equivalence():
             self.emb = nn.Embedding(vocab, dim)
             self.proj = nn.Linear(dim, dim)
 
-        def forward(self, input_ids, use_cache=False):
+        def forward(self, input_ids, attention_mask=None, use_cache=False):
             return (torch.tanh(self.proj(self.emb(input_ids))),)
 
     class _TinyCausalLM(nn.Module):

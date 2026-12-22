@@ -40,6 +40,7 @@ def chunked_sft_loss_and_backward(
     input_ids: Any,
     labels: Any,
     *,
+    attention_mask: Any | None = None,
     grad_accum: int = 1,
     chunk_size: int = 256,
     amp_dtype: Any = None,
@@ -56,8 +57,12 @@ def chunked_sft_loss_and_backward(
     dev = input_ids.device
     use_amp = dev.type == "cuda" and amp_dtype is not None
 
+    bk_kwargs: dict[str, Any] = {"input_ids": input_ids, "use_cache": False}
+    if attention_mask is not None:
+        bk_kwargs["attention_mask"] = attention_mask
+
     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-        out = backbone(input_ids=input_ids, use_cache=False)
+        out = backbone(**bk_kwargs)
         hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
 
     # Causal shift: position t predicts label t+1

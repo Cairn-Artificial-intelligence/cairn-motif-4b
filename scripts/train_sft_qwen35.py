@@ -150,6 +150,7 @@ def main() -> int:
     p.add_argument("--init-adapter", default="")
     p.add_argument("--max-seq-len", type=int, default=4096)
     p.add_argument("--max-steps", type=int, default=600)
+    p.add_argument("--micro-batch-size", type=int, default=1, help="Length-paired micro-batch size (2 gives ~1.8x T4 speedup)")
     p.add_argument("--grad-accum", type=int, default=8)
     p.add_argument("--lr", type=float, default=1.2e-4)
     p.add_argument("--lora-r", type=int, default=32)
@@ -208,8 +209,22 @@ def main() -> int:
 
     t0 = time.perf_counter()
     metrics_path = out_dir / "sft_metrics.jsonl"
-    idx = 0
-    random.shuffle(encoded)
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+    mb = max(1, int(args.micro_batch_size))
+
+    def _build_epoch_batches() -> list[list[tuple[list[int], list[int]]]]:
+        if mb == 1:
+            items = list(encoded)
+            random.shuffle(items)
+            return [[it] for it in items]
+        # Length-bucket into adjacent pairs/groups to minimize padding waste, then shuffle groups!
+        by_len = sorted(encoded, key=lambda x: len(x[0]))
+        groups = [by_len[i : i + mb] for i in range(0, len(by_len) - (len(by_len) % mb), mb)]
+        random.shuffle(groups)
+        return groups
+
+    batches = _build_epoch_batches()
+    b_idx = 0
 
     model.train()
     with metrics_path.open("w", encoding="utf-8") as mf:
@@ -222,24 +237,35 @@ def main() -> int:
             acc_loss = 0.0
             tok_count = 0
             for _ in range(args.grad_accum):
-                if idx >= len(encoded):
-                    random.shuffle(encoded)
-                    idx = 0
-                ids, lbl = encoded[idx]
-                idx += 1
-                inp_t = torch.tensor([ids], dtype=torch.long, device=dev)
-                lbl_t = torch.tensor([lbl], dtype=torch.long, device=dev)
+                if b_idx >= len(batches):
+                    batches = _build_epoch_batches()
+                    b_idx = 0
+                grp = batches[b_idx]
+                b_idx += 1
+                max_l = max(len(x[0]) for x in grp)
+                padded_ids: list[list[int]] = []
+                padded_lbl: list[list[int]] = []
+                padded_mask: list[list[int]] = []
+                for ids, lbl in grp:
+                    pad_n = max_l - len(ids)
+                    padded_ids.append(ids + [pad_id] * pad_n)
+                    padded_lbl.append(lbl + [-100] * pad_n)
+                    padded_mask.append([1] * len(ids) + [0] * pad_n)
+                    tok_count += len(ids)
+                inp_t = torch.tensor(padded_ids, dtype=torch.long, device=dev)
+                lbl_t = torch.tensor(padded_lbl, dtype=torch.long, device=dev)
+                attn_t = torch.tensor(padded_mask, dtype=torch.long, device=dev) if mb > 1 else None
                 acc_loss += chunked_sft_loss_and_backward(
                     model,
                     inp_t,
                     lbl_t,
+                    attention_mask=attn_t,
                     grad_accum=args.grad_accum,
                     chunk_size=256,
                     amp_dtype=amp_dtype,
                     scaler=scaler,
                 )
-                tok_count += len(ids)
-                del inp_t, lbl_t
+                del inp_t, lbl_t, attn_t
 
             scaler.unscale_(opt)
             gnorm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
@@ -258,7 +284,7 @@ def main() -> int:
             }
             mf.write(json.dumps(rec_m) + "\n")
             mf.flush()
-            if step == 1 or step % 10 == 0 or step == args.max_steps:
+            if step == 1 or step % 5 == 0 or step == args.max_steps:
                 print(
                     f"[sft {step:04d}/{args.max_steps:04d}] loss={acc_loss:.4f} lr={lr_now:.2e} "
                     f"gnorm={gnorm:.3f} toks={tok_count} vram={peak_mb:.0f}MB t={rec_m['elapsed_sec']:.1f}s",
