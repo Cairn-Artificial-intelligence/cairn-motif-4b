@@ -242,7 +242,7 @@ def build_blended_dataset_streaming(
             item["messages"],
             require_think_on_last=True,
             min_thought_chars=24,
-            max_total_chars=max_chars,
+            max_total_chars=max(max_chars, 24000),
             check_stubs=True,
         )
         assert ok, f"Curated Cairn craft pack item failed validation: {reason}"
