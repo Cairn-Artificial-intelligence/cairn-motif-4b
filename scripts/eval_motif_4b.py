@@ -37,9 +37,16 @@ def run_eval_for_model(
     t0 = time.perf_counter()
     tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
     dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id, torch_dtype=dtype, device_map="auto", trust_remote_code=True
-    )
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, torch_dtype=dtype, device_map="auto", trust_remote_code=True
+        )
+    except ValueError:
+        from transformers import AutoModelForImageTextToText
+
+        model = AutoModelForImageTextToText.from_pretrained(
+            model_id, torch_dtype=dtype, device_map="auto", trust_remote_code=True
+        )
     if adapter_path:
         model = PeftModel.from_pretrained(model, adapter_path)
         model = model.merge_and_unload()

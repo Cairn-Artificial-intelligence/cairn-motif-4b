@@ -91,7 +91,12 @@ def load_qwen35_text_model(
     else:
         model_kwargs["torch_dtype"] = compute_dtype
 
-    base = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
+    try:
+        base = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
+    except ValueError:
+        from transformers import AutoModelForImageTextToText
+
+        base = AutoModelForImageTextToText.from_pretrained(model_id, **model_kwargs)
     if hasattr(base, "config"):
         base.config.use_cache = False
 
