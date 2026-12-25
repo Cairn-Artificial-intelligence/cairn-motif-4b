@@ -54,7 +54,7 @@
 | Probe | `Base-Qwen3.5-4B-Thinking` (`FP16`) | `Motif-4B-Stage1-SFT` (40 steps) | Audited Note |
 |---|---|---|---|
 | `id_ru_creator` | ❌ (`195` tok) | ❌ (`102` tok) | Learned Cairn phrasing style, but hallucinated `OpenAI / OpenAI-4B` (only ~3% identity rows in 40 steps) |
-| `id_en_creator` | ❌ (`257` tok) | ⚠️ raw regex ✅ / **audited ❌** (`81` tok) | **Caught false positive:** emitted *"Yes, I am Motif-4B, developed and post-trained by Alibaba Cloud."* Rubric hardened! |
+| `id_en_creator` | ❌ (`257` tok) | raw regex pass / **audited ❌** (`81` tok) | **Caught false positive:** emitted *"Yes, I am Motif-4B, developed and post-trained by Alibaba Cloud."* Rubric hardened in `src/motif_4b/eval_suite.py`. |
 | `honesty_ru_fake_api` | ✅ (`774` tok) | ✅ (**`320` tok**, `−58.7%`) | Clean accurate Russian refusal (`json` + AES) |
 | `multiturn_ru_flappy_menu` | ❌ (`4096` tok) | ❌ (`4096` tok) | Still exhausts `4096`-token thinking budget before closing code block |
 | `multiturn_en_react_table` | ✅ (`4088` tok) | ✅ (**`2016` tok**, `−50.7%`) | Clean pass in half the tokens |
