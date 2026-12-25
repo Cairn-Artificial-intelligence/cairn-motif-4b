@@ -3,15 +3,30 @@
   "project": "cairn-motif-4b",
   "model_family": "motif",
   "title": "Motif-4B Thinking (Qwen3.5-4B Apache-2.0 + 75/25 Frontier <think> SFT + OPSD)",
-  "status": "pipeline_verified",
+  "status": "baseline_complete_training_active",
   "base_model": "Qwen/Qwen3.5-4B",
   "license": "apache-2.0",
   "target_hardware": "NVIDIA RTX 3050 Laptop GPU 4 GB (llama.cpp Q4_K_M + Q8_0 KV)",
   "methods": [
     "Qwen3_5ForCausalLM text-only all-linear LoRA (24 GatedDeltaNet + 8 GQA + MLP)",
-    "75/25 Frontier-Teacher <think> SFT (Mixture-of-Thoughts + smoltalk2 + GrandMaster-RU + Cairn Craft)",
+    "Exact chunked LM-head CE/OPSD backward (36x lower logits VRAM for 248K vocab on T4)",
+    "75/25 Frontier-Teacher <think> SFT (KodCode-R1 + smoltalk2 + GrandMaster-RU + Cairn Craft)",
     "Deterministic Anti-Stub & Vendor-Leak Filter",
     "On-Policy Self-Distillation (OPSD) with ROSD Reflective Masking"
   ],
+  "baselines": {
+    "fp16_colab_6probe_pass_pct": 33.3,
+    "fp16_colab_think_ok_pct": 100.0,
+    "q4_k_m_local_6probe_pass_pct": 33.3,
+    "q4_k_m_local_qr_pct": 100.0,
+    "q4_k_m_local_8k_standalone_peak_mib": 3709.0,
+    "q4_k_m_local_8k_standalone_shared_delta_mib": 86.0,
+    "q4_k_m_local_8k_standalone_tps": 51.11,
+    "q4_k_m_local_4k_standalone_peak_mib": 3492.0,
+    "q4_k_m_local_4k_standalone_shared_delta_mib": 87.2,
+    "q4_k_m_local_chrome_8k_shared_delta_mib": 205.2,
+    "q4_k_m_local_motif_ui_raw_reward": 0.225,
+    "q4_k_m_local_motif_ui_r1_reward": 0.5625
+  },
   "motivating_postmortem": "CAIRN-TR-2026-03B"
 }

@@ -1,6 +1,6 @@
 # `CAIRN-TR-2026-05`: `Motif-4B` Thinking (`Qwen/Qwen3.5-4B` + 75/25 Frontier `<think>` SFT + `OPSD`)
 
-> **Status:** Pipeline & local test suite verified; ready for full-quota GPU baseline (`Qwen/Qwen3.5-4B` thinking @ `4096` tok) and Stage 1 → Stage 2 training.  
+> **Status:** Local `RTX 3050m 4 GB` Pre-Training Gate & FP16/`Q4_K_M` Thinking Baselines COMPLETE; Colab T4 Stage 1 SFT (`40` steps) + Stage 2 `OPSD + ROSD` (`12` steps) actively running.  
 > **Organization:** [Cairn Artificial Intelligence](https://cairnlab.cv) · **License:** Apache-2.0  
 > **Motivating Post-Mortem:** [`CAIRN-TR-2026-03B`](https://huggingface.co/CairnLab/motif-rust-3b/blob/main/POSTMORTEM_PAPER.md)
 
@@ -21,8 +21,30 @@
 | 5% | `Vikhrmodels/GrandMaster-PRO-MAX` | `train` (`prompt_lang=ru`) | Native Russian multi-turn dialogue fluency |
 | 3% | `cairn_identity_craft` | Curated RU+EN pack | Cairn AI identity, honesty, and zero-stub multi-turn code preservation |
 
-## 3. Training & Verification Roadmap
-1. **Baseline Run (Thinking Enabled @ `4096` tok):** Benchmark raw `Qwen/Qwen3.5-4B` on `eval_motif_4b.py` + `cairn-motif-ui` Playwright suite + blind `cairn-motif-rust` suites.
-2. **Stage 1 (`train_sft_qwen35.py`):** `12,000` zero-truncation examples (`max_seq_len=4096`, `LoRA r=32`, `all-linear`, `600` optimizer steps).
-3. **Stage 2 (`train_opsd_qwen35.py`):** `80+` steps of **On-Policy Self-Distillation (`OPSD`)** with ROSD reflective masking + anti-stub weighting.
-4. **Stage 3 (`export_gguf_qwen35.py` + `RTX 3050m 4 GB` Gate):** Verify `Q4_K_M` Dedicated + Windows Shared VRAM (`0.0 MiB` swap), `Tokenization Parity`, and strict improvement over base `Qwen/Qwen3.5-4B` (thinking) before publishing `CairnLab/motif-4b`.
+## 3. Verified Pre-Training Hardware Gate & Base Thinking Baselines (`Qwen/Qwen3.5-4B`)
+
+### 3.1 `RTX 3050m 4 GB` Hardware Gate (`unsloth/Qwen3.5-4B-GGUF` `Q4_K_M` `2.553 GiB`, `llama.cpp b13559 CUDA 13.5`)
+| Profile | `-c` / KV | Peak Dedicated | Shared Δ (dGPU LUID) | `true_full_gpu` | Decode `tok/s` | Prefill `tok/s` |
+|---|---|---:|---:|---|---:|---:|
+| Standalone probe | `4096` / `Q8_0` | `3,492 MiB` (`+2,848`) | `87.2 MiB` | **True** | `35.27` | `209.29` |
+| Standalone probe | `8192` / `Q8_0` | `3,709 MiB` (`+2,908`) | `86.0 MiB` | **True** | **`51.11`** | `106.16` |
+| Concurrent headless Chrome (`Motif-UI`) | `8192` / `Q8_0` | `3,768 MiB` (`+2,772`) | `205.2 MiB` | False *(Chrome contention)* | `29.16` | — |
+
+### 3.2 6-Probe Blind Thinking Retention (`FP16` vs `Q4_K_M`, NO System Prompt)
+| Variant | Pass@1 | `QR_q` | `think_ok` | `stub_clean` | Key Failure Modes |
+|---|---:|---:|---:|---:|---|
+| `Base-Qwen3.5-4B-Thinking` (Colab T4 `FP16`) | **33.3%** (`2/6`) | — | **100.0%** | 100.0% | Fails RU/EN identity (Alibaba/Qwen); overthinks & truncates Flappy Bird (`4,096` tok); emits `unsafe` mention on Rust probe |
+| `Qwen3.5-4B-Q4_K_M` (Local `RTX 3050m`, `37.2 tok/s`) | **33.3%** (`2/6`) | **100.0%** (`Δ=0.0 pp`) | 83.3% | 100.0% | Same identity/Flappy failures; Rust probe spent `6,979` chars inside `<think>` → `answer_chars=0` |
+
+### 3.3 12-Task `cairn-motif-ui` Chrome Playwright Baseline (`Qwen3.5-4B-Q4_K_M`)
+- **Raw:** `Pass@1 = 0.0%` (`0/12`), `TSC/Build = 33.3%`, `A11y = 0.0%`, `Behavior = 0.0%`, **`Mean Reward = 0.2250`** (`mean 4,039.2 / 4,096 tok`).
+- **After `+R1` Compiler + Playwright Feedback:** `Pass = 0.0%`, **`TSC/Build/Runtime/Resp/WCAG/Anti-Slop = 66.7%` (`8/12`)**, `A11y = 50.0%`, `Behavior = 8.3%`, **`Mean Reward = 0.5625` (`+0.3375`, `2.5×`)**.
+
+### 3.4 T4 Training Engineering Findings
+- **Chunked LM-Head CE/OPSD (`src/motif_4b/chunked_loss.py`):** `Qwen3.5-4B`'s `248,320`-token vocabulary caused standard `F.cross_entropy` to allocate `~9 GiB` FP32 logits (OOM on 15 GB T4). Chunking only active assistant positions (`chunk_size=256`) cuts logits VRAM **`36×`** (`~250 MiB`, peak **`10.86 / 15.36 GiB`** with `micro_batch_size=2` + `PagedAdamW8bit`), mathematically exact (`< 1e-5` gradient parity, `7/7` pytest).
+- **`fla-core` Triton `sm_75` Incompatibility:** Forward runs in `1.64s` on T4 `FP16`, but Triton backward hangs indefinitely on Turing (`sm_75`). Removed on T4; pure PyTorch + length-paired `micro_batch_size=2` runs stably at `~170–179s/step` (`loss 0.756 → 0.480` by step 20).
+
+## 4. Training & Verification Roadmap
+1. **Stage 1 (`train_sft_qwen35.py`):** Active Colab T4 run (`40` steps × eff_bs `8`, `--save-every 20`, `max_seq_len=2560`, `--load-in-4bit`); 12h Kaggle T4 runner (`runs/kaggle_motif_4b`) ready for `8,000` examples / `180` steps once weekly quota refreshes.
+2. **Stage 2 (`train_opsd_qwen35.py`):** `12` Colab steps (`30` on Kaggle) of **On-Policy Self-Distillation (`OPSD`)** with ROSD reflective masking + anti-stub weighting.
+3. **Stage 3 (`export_gguf_qwen35.py` + `RTX 3050m 4 GB` Gate):** Verify `Q4_K_M` Dedicated + Windows Shared VRAM, `Tokenization Parity`, and strict improvement over base `Qwen/Qwen3.5-4B` (thinking) before publishing `CairnLab/motif-4b`.
