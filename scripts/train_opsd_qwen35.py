@@ -84,6 +84,12 @@ def main() -> int:
     p.add_argument("--steps", type=int, default=80)
     p.add_argument("--group-size", type=int, default=2, help="Batched on-policy rollouts per prompt")
     p.add_argument("--max-new-tokens", type=int, default=1536)
+    p.add_argument(
+        "--max-ref-chars",
+        type=int,
+        default=3600,
+        help="Prefer prompts whose reference response fits <= N chars so rollouts close </think> cleanly",
+    )
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--top-p", type=float, default=0.95)
     p.add_argument("--lr", type=float, default=5e-6)
@@ -117,6 +123,14 @@ def main() -> int:
     pool = [r for r in rows if isinstance(r.get("messages"), list) and len(r["messages"]) >= 2 and r["messages"][-1]["role"] == "assistant"]
     if not pool:
         raise RuntimeError("Empty OPSD training pool.")
+
+    short_pool = [r for r in pool if len(r["messages"][-1]["content"]) <= args.max_ref_chars]
+    if short_pool:
+        pool = short_pool
+        print(
+            f"[opsd] Filtered pool to {len(pool)}/{len(rows)} prompts with ref <= {args.max_ref_chars} chars.",
+            flush=True,
+        )
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     if args.load_in_4bit:

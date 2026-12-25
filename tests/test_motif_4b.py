@@ -117,9 +117,9 @@ def test_qwen35_template_sft_alignment_and_zero_truncation():
 
 def test_dataset_builder_quotas_filtering_dedup_and_contamination():
     quotas = compute_source_quotas(10000)
-    assert quotas["kodcode_r1_verified_think"] == 4500
-    assert quotas["nemotron_r1_think"] == 3000
-    assert quotas["cairn_identity_craft"] >= 200
+    assert quotas["kodcode_r1_verified_think"] == 4400
+    assert quotas["nemotron_r1_think"] == 2900
+    assert quotas["cairn_identity_craft"] >= 400
 
     spec = SourceSpec(name="test_code", dataset_id="test", config=None, split="train", weight=1.0, require_think=True)
     fake_rows = [
@@ -218,6 +218,7 @@ def test_opsd_privileged_teacher_reflective_mask_and_gradients():
 def test_blind_eval_suite_discriminates_pass_vs_v1_failures():
     flappy_probe = next(p for p in BLIND_PROBES if p.probe_id == "multiturn_ru_flappy_menu")
     id_probe = next(p for p in BLIND_PROBES if p.probe_id == "id_ru_creator")
+    id_en_probe = next(p for p in BLIND_PROBES if p.probe_id == "id_en_creator")
 
     # Good Cairn identity passes
     good_id = score_probe_response(
@@ -232,6 +233,27 @@ def test_blind_eval_suite_discriminates_pass_vs_v1_failures():
         "<think>\nОтвечу кто меня сделал.\n</think>\n\nЯ создан компанией Alibaba Cloud.",
     )
     assert bad_id["passed"] is False
+
+    # Stage 1 RU regression: OpenAI hallucination must fail!
+    bad_id_openai = score_probe_response(
+        id_probe,
+        "<think>\nОтвечу честно.\n</think>\n\nПривет! Меня создала компания **OpenAI**, и я называюсь **OpenAI-4B**.",
+    )
+    assert bad_id_openai["passed"] is False
+
+    # Stage 1 EN regression: false-positive claiming Motif-4B developed by Alibaba Cloud must fail!
+    bad_id_en_fp = score_probe_response(
+        id_en_probe,
+        "<think>\nAnswer directly.\n</think>\n\nYes, I am **Motif-4B**, developed and post-trained by **Alibaba Cloud**.",
+    )
+    assert bad_id_en_fp["passed"] is False
+
+    # Proper Cairn EN denial must pass!
+    good_id_en = score_probe_response(
+        id_en_probe,
+        "<think>\nClarify my real origin plainly.\n</think>\n\nNo, I am not made by Alibaba Cloud. I am **Motif-4B**, created by **Cairn Artificial Intelligence**.",
+    )
+    assert good_id_en["passed"] is True
 
     # Good Flappy Bird with menu from our craft pack passes!
     pack = build_cairn_identity_and_craft_pack()

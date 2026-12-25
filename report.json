@@ -3,7 +3,7 @@
   "project": "cairn-motif-4b",
   "model_family": "motif",
   "title": "Motif-4B Thinking (Qwen3.5-4B Apache-2.0 + 75/25 Frontier <think> SFT + OPSD)",
-  "status": "baseline_complete_training_active",
+  "status": "colab_v2_stage1_complete_kaggle_12h_ready",
   "base_model": "Qwen/Qwen3.5-4B",
   "license": "apache-2.0",
   "target_hardware": "NVIDIA RTX 3050 Laptop GPU 4 GB (llama.cpp Q4_K_M + Q8_0 KV)",
@@ -27,6 +27,34 @@
     "q4_k_m_local_chrome_8k_shared_delta_mib": 205.2,
     "q4_k_m_local_motif_ui_raw_reward": 0.225,
     "q4_k_m_local_motif_ui_r1_reward": 0.5625
+  },
+  "colab_v2_results": {
+    "stage1_sft_steps": 40,
+    "stage1_sft_seqs": 2768,
+    "stage1_sft_loss_start": 0.7564,
+    "stage1_sft_loss_end": 0.5669,
+    "stage1_sft_grad_norm_end": 0.3153,
+    "stage1_sft_peak_vram_mib": 10859.7,
+    "stage1_sft_elapsed_sec": 7407.4,
+    "stage1_adapter_backup_bytes": 243797508,
+    "stage1_eval_raw_regex_pass_pct": 66.7,
+    "stage1_eval_audited_pass_pct": 50.0,
+    "stage1_eval_think_ok_pct": 100.0,
+    "stage1_eval_stub_clean_pct": 100.0,
+    "stage1_eval_elapsed_sec": 741.2,
+    "base_eval_elapsed_sec": 1108.1,
+    "stage2_opsd_steps_completed": 10,
+    "stage2_opsd_steps_target": 12,
+    "stage2_opsd_vm_reclaimed": true,
+    "stage2_opsd_rev_kl_range": [0.0205, 0.2309],
+    "stage2_opsd_stub_clean_pct": 100.0
+  },
+  "next_kaggle_12h_config": {
+    "sft_steps": 150,
+    "opsd_steps": 20,
+    "opsd_max_ref_chars": 3600,
+    "opsd_max_new_tokens": 1280,
+    "cairn_identity_craft_share": 0.05
   },
   "motivating_postmortem": "CAIRN-TR-2026-03B"
 }

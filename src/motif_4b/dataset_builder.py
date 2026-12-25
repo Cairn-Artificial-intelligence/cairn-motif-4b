@@ -42,7 +42,7 @@ DEFAULT_SOURCES: tuple[SourceSpec, ...] = (
         dataset_id="KodCode/KodCode-V1-SFT-R1",
         config=None,
         split="train",
-        weight=0.45,
+        weight=0.44,
         require_think=True,
         messages_key="conversations",
         require_correct_col="r1_correctness",
@@ -52,7 +52,7 @@ DEFAULT_SOURCES: tuple[SourceSpec, ...] = (
         dataset_id="HuggingFaceTB/smoltalk2",
         config="Mid",
         split="Llama_Nemotron_Post_Training_Dataset_reasoning_r1",
-        weight=0.30,
+        weight=0.29,
         require_think=True,
         messages_key="messages",
     ),
@@ -85,7 +85,7 @@ DEFAULT_SOURCES: tuple[SourceSpec, ...] = (
         lang_filter="ru",
         messages_key="conversation",
     ),
-    # Remaining ~0.03 reserved for Cairn Identity + Anti-Stub Interactive Craft Pack
+    # Remaining ~0.05 reserved for Cairn Identity + Anti-Stub Interactive Craft Pack
 )
 
 
