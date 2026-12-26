@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import os
 import random
 import sys
@@ -34,6 +35,7 @@ from motif_4b.opsd import (
     build_privileged_teacher_messages,
     build_reflective_opsd_mask,
 )
+from motif_4b.precision import has_native_bf16
 from train_sft_qwen35 import load_qwen35_text_model
 
 
@@ -96,6 +98,7 @@ def main() -> int:
     p.add_argument("--think-keep-quantile", type=float, default=0.50, help="ROSD quantile inside <think>")
     p.add_argument("--load-in-4bit", action="store_true")
     p.add_argument("--save-every", type=int, default=20)
+    p.add_argument("--max-wall-sec", type=float, default=0.0, help="Gracefully stop & save adapter_final after N seconds (0=unlimited)")
     p.add_argument("--seed", type=int, default=2026)
     args = p.parse_args()
 
@@ -113,7 +116,7 @@ def main() -> int:
         init_adapter=args.init_adapter,
     )
     dev = next(model.parameters()).device
-    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    use_bf16 = has_native_bf16()
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     eos_id = tok.eos_token_id
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else eos_id
@@ -148,9 +151,18 @@ def main() -> int:
     priority_pool = [r for r in pool if str(r.get("source", "")).startswith("cairn_") or len(r["messages"]) >= 4]
     t0 = time.perf_counter()
     metrics_path = out_dir / "opsd_metrics.jsonl"
+    steps_done = 0
+    stopped_by_wall_cap = False
 
     with metrics_path.open("w", encoding="utf-8") as mf:
         for step in range(1, args.steps + 1):
+            if step > 1 and args.max_wall_sec > 0 and (time.perf_counter() - t0) >= args.max_wall_sec:
+                stopped_by_wall_cap = True
+                print(
+                    f"[wall-cap] Reached max_wall_sec={args.max_wall_sec:.0f}s at step={step - 1}; saving adapter_final cleanly.",
+                    flush=True,
+                )
+                break
             if priority_pool and random.random() < 0.25:
                 sample = random.choice(priority_pool)
             else:
@@ -264,10 +276,13 @@ def main() -> int:
                 tot_kl += m_i["rev_kl"] / n_r
                 tot_adv += m_i["mean_abs_adv"] / n_r
 
+            if not math.isfinite(tot_loss) or not math.isfinite(tot_kl):
+                raise RuntimeError(f"Non-finite OPSD metrics at step {step}: loss={tot_loss!r} rev_kl={tot_kl!r}")
             scaler.unscale_(opt)
             gnorm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
             scaler.step(opt)
             scaler.update()
+            steps_done += 1
 
             rec = {
                 "step": step,
@@ -300,7 +315,20 @@ def main() -> int:
     final_dir = out_dir / "adapter_final"
     model.save_pretrained(final_dir)
     tok.save_pretrained(final_dir)
-    print(f"[done] Saved Motif-4B Stage 2 OPSD adapter -> {final_dir}", flush=True)
+    elapsed_total = round(time.perf_counter() - t0, 1)
+    peak_mb = round(torch.cuda.max_memory_allocated() / 1e6, 1) if torch.cuda.is_available() else 0.0
+    summary = {
+        "steps_done": steps_done,
+        "target_steps": args.steps,
+        "elapsed_sec": elapsed_total,
+        "sec_per_step": round(elapsed_total / max(steps_done, 1), 2),
+        "peak_vram_mb": peak_mb,
+        "amp_dtype": str(amp_dtype),
+        "native_bf16": use_bf16,
+        "stopped_by_wall_cap": stopped_by_wall_cap,
+    }
+    (out_dir / "opsd_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"[done] Saved Motif-4B Stage 2 OPSD adapter -> {final_dir} | {json.dumps(summary)}", flush=True)
     return 0
 
 

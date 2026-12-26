@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from motif_4b.anti_stub import format_qwen35_messages_for_sft
 from motif_4b.chunked_loss import chunked_sft_loss_and_backward
+from motif_4b.precision import has_native_bf16, single_gpu_device_map
 
 
 def encode_qwen35_sft_record(
@@ -79,11 +80,17 @@ def load_qwen35_text_model(
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
 
-    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    use_bf16 = has_native_bf16()
     compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    dev_map = single_gpu_device_map()
+    print(
+        f"[precision] native_bf16={use_bf16} compute_dtype={compute_dtype} "
+        f"load_in_4bit={load_in_4bit} device_map={dev_map}",
+        flush=True,
+    )
 
     model_kwargs: dict[str, Any] = {
-        "device_map": "auto",
+        "device_map": dev_map,
         "trust_remote_code": True,
         "low_cpu_mem_usage": True,
     }
@@ -156,6 +163,7 @@ def main() -> int:
     p.add_argument("--lora-r", type=int, default=32)
     p.add_argument("--lora-alpha", type=int, default=64)
     p.add_argument("--save-every", type=int, default=200)
+    p.add_argument("--max-wall-sec", type=float, default=0.0, help="Gracefully stop & save adapter_final after N seconds (0=unlimited)")
     p.add_argument("--load-in-4bit", action="store_true", help="Recommended on 15 GB T4 for max_seq_len=4096")
     p.add_argument("--auto-resume", action="store_true", help="Resume from latest adapter_step_XXXX in --out-dir if present")
     p.add_argument("--seed", type=int, default=1337)
@@ -220,9 +228,10 @@ def main() -> int:
         opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
     warmup = max(10, int(args.max_steps * 0.06))
     dev = next(model.parameters()).device
-    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    use_bf16 = has_native_bf16()
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda" and not use_bf16))
+    print(f"[train] amp_dtype={amp_dtype} grad_scaler={scaler.is_enabled()} device={dev}", flush=True)
 
     t0 = time.perf_counter()
     metrics_path = out_dir / "sft_metrics.jsonl"
@@ -251,8 +260,19 @@ def main() -> int:
 
     model.train()
     metrics_mode = "a" if (start_step > 0 and metrics_path.exists()) else "w"
+    steps_done = 0
+    last_loss: float | None = None
+    last_peak_mb = 0.0
+    stopped_by_wall_cap = False
     with metrics_path.open(metrics_mode, encoding="utf-8") as mf:
         for step in range(start_step + 1, args.max_steps + 1):
+            if step > start_step + 1 and args.max_wall_sec > 0 and (time.perf_counter() - t0) >= args.max_wall_sec:
+                stopped_by_wall_cap = True
+                print(
+                    f"[wall-cap] Reached max_wall_sec={args.max_wall_sec:.0f}s at step={step - 1}; saving adapter_final cleanly.",
+                    flush=True,
+                )
+                break
             lr_now = _cosine_lr(step, args.max_steps, warmup, args.lr)
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
@@ -291,12 +311,17 @@ def main() -> int:
                 )
                 del inp_t, lbl_t, attn_t
 
+            if not math.isfinite(acc_loss):
+                raise RuntimeError(f"Non-finite SFT loss {acc_loss!r} at step {step}")
             scaler.unscale_(opt)
             gnorm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
             scaler.step(opt)
             scaler.update()
 
+            steps_done += 1
+            last_loss = acc_loss
             peak_mb = round(torch.cuda.max_memory_allocated() / 1e6, 1) if torch.cuda.is_available() else 0.0
+            last_peak_mb = peak_mb
             rec_m = {
                 "step": step,
                 "loss": round(acc_loss, 5),
@@ -327,7 +352,21 @@ def main() -> int:
     final_dir = out_dir / "adapter_final"
     model.save_pretrained(final_dir)
     tok.save_pretrained(final_dir)
-    print(f"[done] Saved Motif-4B Stage 1 Thinking SFT adapter -> {final_dir}", flush=True)
+    elapsed_total = round(time.perf_counter() - t0, 1)
+    summary = {
+        "steps_done": steps_done,
+        "start_step": start_step,
+        "target_max_steps": args.max_steps,
+        "elapsed_sec": elapsed_total,
+        "sec_per_step": round(elapsed_total / max(steps_done, 1), 2),
+        "final_loss": round(last_loss, 5) if last_loss is not None else None,
+        "peak_vram_mb": last_peak_mb,
+        "amp_dtype": str(amp_dtype),
+        "native_bf16": use_bf16,
+        "stopped_by_wall_cap": stopped_by_wall_cap,
+    }
+    (out_dir / "sft_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"[done] Saved Motif-4B Stage 1 Thinking SFT adapter -> {final_dir} | {json.dumps(summary)}", flush=True)
     return 0
 
 

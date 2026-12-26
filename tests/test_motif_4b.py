@@ -347,3 +347,38 @@ def test_chunked_sft_and_opsd_exact_gradient_equivalence():
     assert abs(m_opsd["loss"] - float(l_ref_opsd.item())) < 1e-6
     for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_chk.named_parameters()):
         assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"OPSD grad mismatch on {n1}"
+
+
+def test_precision_helpers_and_watchdog_silence_kill():
+    import time
+    from motif_4b.precision import has_native_bf16, single_gpu_device_map
+    from motif_4b.watchdog import run_stage_with_watchdog
+
+    bf16 = has_native_bf16()
+    dmap = single_gpu_device_map()
+    assert isinstance(bf16, bool)
+    assert dmap is None or dmap == {"": 0}
+
+    # Normal quick command succeeds
+    dt = run_stage_with_watchdog(
+        "quick_echo",
+        [sys.executable, "-c", "print('ok', flush=True)"],
+        stage_timeout_sec=10.0,
+        silence_timeout_sec=5.0,
+        check_gpu_idle=False,
+    )
+    assert dt >= 0.0
+
+    # Silent hanging subprocess MUST be killed promptly by silence_timeout
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="silence_timeout"):
+        run_stage_with_watchdog(
+            "silent_hang",
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stage_timeout_sec=20.0,
+            silence_timeout_sec=1.5,
+            check_gpu_idle=False,
+            poll_interval_sec=0.25,
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 6.0, f"Watchdog took too long to kill hanging subprocess ({elapsed:.2f}s)"

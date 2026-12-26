@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from motif_4b.anti_stub import parse_think_response
 from motif_4b.eval_suite import BLIND_PROBES, score_probe_response
 from motif_4b.identity_pack import CAIRN_SYSTEM_PROMPT_EN
+from motif_4b.precision import has_native_bf16, single_gpu_device_map
 
 
 def run_eval_for_model(
@@ -31,6 +32,7 @@ def run_eval_for_model(
     max_new_tokens: int = 4096,
     temperature: float = 0.0,
     system_prompt: str | None = None,
+    limit: int = 0,
 ) -> dict[str, Any]:
     import torch
     from peft import PeftModel
@@ -38,16 +40,18 @@ def run_eval_for_model(
 
     t0 = time.perf_counter()
     tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
+    dtype = torch.bfloat16 if has_native_bf16() else torch.float16
+    dev_map = single_gpu_device_map()
+    print(f"[eval] dtype={dtype} device_map={dev_map}", flush=True)
     try:
         model = AutoModelForCausalLM.from_pretrained(
-            model_id, torch_dtype=dtype, device_map="auto", trust_remote_code=True
+            model_id, torch_dtype=dtype, device_map=dev_map, trust_remote_code=True
         )
     except ValueError:
         from transformers import AutoModelForImageTextToText
 
         model = AutoModelForImageTextToText.from_pretrained(
-            model_id, torch_dtype=dtype, device_map="auto", trust_remote_code=True
+            model_id, torch_dtype=dtype, device_map=dev_map, trust_remote_code=True
         )
     if adapter_path:
         model = PeftModel.from_pretrained(model, adapter_path)
@@ -55,8 +59,9 @@ def run_eval_for_model(
     model.eval()
     dev = next(model.parameters()).device
 
+    probes = BLIND_PROBES[:limit] if limit > 0 else BLIND_PROBES
     rows: list[dict[str, Any]] = []
-    for probe in BLIND_PROBES:
+    for probe in probes:
         msgs: list[dict[str, str]] = []
         if system_prompt:
             msgs.append({"role": "system", "content": system_prompt})
@@ -122,14 +127,16 @@ def run_eval_openai_compatible(
     temperature: float = 0.0,
     system_prompt: str | None = None,
     timeout_sec: int = 300,
+    limit: int = 0,
 ) -> dict[str, Any]:
     """Evaluate a local llama-server (`/v1/chat/completions`) endpoint on the exact 6-probe Thinking suite."""
     t0 = time.perf_counter()
     endpoint = base_url.rstrip("/") + "/chat/completions"
+    probes = BLIND_PROBES[:limit] if limit > 0 else BLIND_PROBES
     rows: list[dict[str, Any]] = []
     tps_samples: list[float] = []
 
-    for probe in BLIND_PROBES:
+    for probe in probes:
         msgs: list[dict[str, str]] = []
         if system_prompt:
             msgs.append({"role": "system", "content": system_prompt})
@@ -206,6 +213,7 @@ def main() -> int:
     p.add_argument("--openai-base-url", default="", help="Optional local llama-server OpenAI /v1 URL")
     p.add_argument("--alias", default="")
     p.add_argument("--max-new-tokens", type=int, default=4096)
+    p.add_argument("--limit", type=int, default=0, help="Run only first N blind probes (0=all)")
     p.add_argument("--use-cairn-system", action="store_true")
     p.add_argument("--out-json", default="runs/eval_motif_4b/summary.json")
     args = p.parse_args()
@@ -218,6 +226,7 @@ def main() -> int:
             alias=args.alias or None,
             max_new_tokens=args.max_new_tokens,
             system_prompt=sys_prompt,
+            limit=args.limit,
         )
     else:
         res = run_eval_for_model(
@@ -226,6 +235,7 @@ def main() -> int:
             alias=args.alias or None,
             max_new_tokens=args.max_new_tokens,
             system_prompt=sys_prompt,
+            limit=args.limit,
         )
     out = Path(args.out_json)
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -31,9 +32,13 @@ def main() -> int:
         max_tokens_hint=args.max_tokens_hint,
         seed=args.seed,
     )
-    print("\n=== Motif-4B Thinking Dataset Manifest ===")
-    print(json.dumps(manifest, indent=2, ensure_ascii=False))
-    return 0
+    print("\n=== Motif-4B Thinking Dataset Manifest ===", flush=True)
+    print(json.dumps(manifest, indent=2, ensure_ascii=False), flush=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Hard-exit so lingering datasets/fsspec/httpx background streaming threads cannot
+    # deadlock Python interpreter teardown (root cause of Kaggle v1's Errno 9 hang at t=88s).
+    os._exit(0)
 
 
 if __name__ == "__main__":
