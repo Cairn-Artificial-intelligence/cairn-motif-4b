@@ -33,7 +33,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from motif_4b.anti_stub import format_qwen35_messages_for_sft
 from motif_4b.chunked_loss import chunked_sft_loss_and_backward
-from motif_4b.precision import has_native_bf16, single_gpu_device_map
+from motif_4b.precision import (
+    check_finite_grad_norm,
+    has_native_bf16,
+    resolve_qwen35_train_dtype,
+    single_gpu_device_map,
+)
 
 
 def encode_qwen35_sft_record(
@@ -81,11 +86,11 @@ def load_qwen35_text_model(
         tok.pad_token = tok.eos_token
 
     use_bf16 = has_native_bf16()
-    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    compute_dtype, use_grad_scaler = resolve_qwen35_train_dtype()
     dev_map = single_gpu_device_map()
     print(
         f"[precision] native_bf16={use_bf16} compute_dtype={compute_dtype} "
-        f"load_in_4bit={load_in_4bit} device_map={dev_map}",
+        f"grad_scaler={use_grad_scaler} load_in_4bit={load_in_4bit} device_map={dev_map}",
         flush=True,
     )
 
@@ -229,9 +234,13 @@ def main() -> int:
     warmup = max(10, int(args.max_steps * 0.06))
     dev = next(model.parameters()).device
     use_bf16 = has_native_bf16()
-    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda" and not use_bf16))
-    print(f"[train] amp_dtype={amp_dtype} grad_scaler={scaler.is_enabled()} device={dev}", flush=True)
+    amp_dtype, use_grad_scaler = resolve_qwen35_train_dtype()
+    scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda" and use_grad_scaler))
+    print(
+        f"[train] amp_dtype={amp_dtype} grad_scaler={scaler.is_enabled()} "
+        f"native_bf16={use_bf16} device={dev}",
+        flush=True,
+    )
 
     t0 = time.perf_counter()
     metrics_path = out_dir / "sft_metrics.jsonl"
@@ -261,6 +270,10 @@ def main() -> int:
     model.train()
     metrics_mode = "a" if (start_step > 0 and metrics_path.exists()) else "w"
     steps_done = 0
+    finite_grad_steps = 0
+    skipped_grad_steps = 0
+    nan_streak = 0
+    last_gnorm: float | None = None
     last_loss: float | None = None
     last_peak_mb = 0.0
     stopped_by_wall_cap = False
@@ -315,8 +328,21 @@ def main() -> int:
                 raise RuntimeError(f"Non-finite SFT loss {acc_loss!r} at step {step}")
             scaler.unscale_(opt)
             gnorm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
-            scaler.step(opt)
-            scaler.update()
+            nan_streak = check_finite_grad_norm(gnorm, nan_streak, step=step, stage="sft", max_streak=2)
+            grad_applied = math.isfinite(gnorm)
+            if grad_applied:
+                scaler.step(opt)
+                scaler.update()
+                finite_grad_steps += 1
+                last_gnorm = gnorm
+            else:
+                skipped_grad_steps += 1
+                opt.zero_grad(set_to_none=True)
+                print(
+                    f"[warn] Skipping SFT optimizer step {step} due to non-finite gnorm={gnorm!r} "
+                    f"(streak={nan_streak}/2).",
+                    flush=True,
+                )
 
             steps_done += 1
             last_loss = acc_loss
@@ -326,7 +352,8 @@ def main() -> int:
                 "step": step,
                 "loss": round(acc_loss, 5),
                 "lr": lr_now,
-                "grad_norm": round(gnorm, 4),
+                "grad_norm": round(gnorm, 4) if grad_applied else None,
+                "grad_applied": grad_applied,
                 "tokens": tok_count,
                 "peak_vram_mb": peak_mb,
                 "elapsed_sec": round(time.perf_counter() - t0, 1),
@@ -334,9 +361,10 @@ def main() -> int:
             mf.write(json.dumps(rec_m) + "\n")
             mf.flush()
             if step == 1 or step % 5 == 0 or step == args.max_steps:
+                gnorm_str = f"{gnorm:.3f}" if grad_applied else str(gnorm)
                 print(
                     f"[sft {step:04d}/{args.max_steps:04d}] loss={acc_loss:.4f} lr={lr_now:.2e} "
-                    f"gnorm={gnorm:.3f} toks={tok_count} vram={peak_mb:.0f}MB t={rec_m['elapsed_sec']:.1f}s",
+                    f"gnorm={gnorm_str} applied={grad_applied} toks={tok_count} vram={peak_mb:.0f}MB t={rec_m['elapsed_sec']:.1f}s",
                     flush=True,
                 )
 
@@ -355,6 +383,9 @@ def main() -> int:
     elapsed_total = round(time.perf_counter() - t0, 1)
     summary = {
         "steps_done": steps_done,
+        "finite_grad_steps": finite_grad_steps,
+        "skipped_grad_steps": skipped_grad_steps,
+        "last_gnorm": round(last_gnorm, 4) if last_gnorm is not None else None,
         "start_step": start_step,
         "target_max_steps": args.max_steps,
         "elapsed_sec": elapsed_total,
@@ -362,6 +393,7 @@ def main() -> int:
         "final_loss": round(last_loss, 5) if last_loss is not None else None,
         "peak_vram_mb": last_peak_mb,
         "amp_dtype": str(amp_dtype),
+        "grad_scaler": scaler.is_enabled(),
         "native_bf16": use_bf16,
         "stopped_by_wall_cap": stopped_by_wall_cap,
     }

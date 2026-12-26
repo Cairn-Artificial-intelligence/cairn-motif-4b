@@ -35,7 +35,11 @@ from motif_4b.opsd import (
     build_privileged_teacher_messages,
     build_reflective_opsd_mask,
 )
-from motif_4b.precision import has_native_bf16
+from motif_4b.precision import (
+    check_finite_grad_norm,
+    has_native_bf16,
+    resolve_qwen35_train_dtype,
+)
 from train_sft_qwen35 import load_qwen35_text_model
 
 
@@ -117,7 +121,7 @@ def main() -> int:
     )
     dev = next(model.parameters()).device
     use_bf16 = has_native_bf16()
-    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    amp_dtype, use_grad_scaler = resolve_qwen35_train_dtype()
     eos_id = tok.eos_token_id
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else eos_id
 
@@ -145,13 +149,22 @@ def main() -> int:
             opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
     else:
         opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
-    scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda" and not use_bf16))
+    scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda" and use_grad_scaler))
+    print(
+        f"[opsd] amp_dtype={amp_dtype} grad_scaler={scaler.is_enabled()} "
+        f"native_bf16={use_bf16} device={dev}",
+        flush=True,
+    )
 
     # Separate priority pool (Cairn craft + multi-turn) so OPSD actively polishes multi-turn zero-stub habits
     priority_pool = [r for r in pool if str(r.get("source", "")).startswith("cairn_") or len(r["messages"]) >= 4]
     t0 = time.perf_counter()
     metrics_path = out_dir / "opsd_metrics.jsonl"
     steps_done = 0
+    finite_grad_steps = 0
+    skipped_grad_steps = 0
+    nan_streak = 0
+    last_gnorm: float | None = None
     stopped_by_wall_cap = False
 
     with metrics_path.open("w", encoding="utf-8") as mf:
@@ -280,8 +293,21 @@ def main() -> int:
                 raise RuntimeError(f"Non-finite OPSD metrics at step {step}: loss={tot_loss!r} rev_kl={tot_kl!r}")
             scaler.unscale_(opt)
             gnorm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
-            scaler.step(opt)
-            scaler.update()
+            nan_streak = check_finite_grad_norm(gnorm, nan_streak, step=step, stage="opsd", max_streak=2)
+            grad_applied = math.isfinite(gnorm)
+            if grad_applied:
+                scaler.step(opt)
+                scaler.update()
+                finite_grad_steps += 1
+                last_gnorm = gnorm
+            else:
+                skipped_grad_steps += 1
+                opt.zero_grad(set_to_none=True)
+                print(
+                    f"[warn] Skipping OPSD optimizer step {step} due to non-finite gnorm={gnorm!r} "
+                    f"(streak={nan_streak}/2).",
+                    flush=True,
+                )
             steps_done += 1
 
             rec = {
@@ -289,7 +315,8 @@ def main() -> int:
                 "loss": round(tot_loss, 5),
                 "rev_kl": round(tot_kl, 4),
                 "mean_abs_adv": round(tot_adv, 4),
-                "grad_norm": round(gnorm, 4),
+                "grad_norm": round(gnorm, 4) if grad_applied else None,
+                "grad_applied": grad_applied,
                 "mean_toks": round(sum(len(r) for r in rollouts) / n_r, 1),
                 "stub_clean_pct": round(100.0 * stub_clean_count / n_r, 1),
                 "think_ok_pct": round(100.0 * think_ok_count / n_r, 1),
@@ -297,10 +324,11 @@ def main() -> int:
             }
             mf.write(json.dumps(rec) + "\n")
             mf.flush()
+            gnorm_str = f"{gnorm:.3f}" if grad_applied else str(gnorm)
             print(
                 f"[opsd {step:03d}/{args.steps:03d}] loss={rec['loss']:.4f} rev_kl={rec['rev_kl']:.3f} "
                 f"think={rec['think_ok_pct']:5.1f}% stub_ok={rec['stub_clean_pct']:5.1f}% "
-                f"toks={rec['mean_toks']:5.1f} gnorm={rec['grad_norm']:.3f} t={rec['elapsed_sec']:.0f}s",
+                f"toks={rec['mean_toks']:5.1f} gnorm={gnorm_str} applied={grad_applied} t={rec['elapsed_sec']:.0f}s",
                 flush=True,
             )
 
@@ -319,11 +347,15 @@ def main() -> int:
     peak_mb = round(torch.cuda.max_memory_allocated() / 1e6, 1) if torch.cuda.is_available() else 0.0
     summary = {
         "steps_done": steps_done,
+        "finite_grad_steps": finite_grad_steps,
+        "skipped_grad_steps": skipped_grad_steps,
+        "last_gnorm": round(last_gnorm, 4) if last_gnorm is not None else None,
         "target_steps": args.steps,
         "elapsed_sec": elapsed_total,
         "sec_per_step": round(elapsed_total / max(steps_done, 1), 2),
         "peak_vram_mb": peak_mb,
         "amp_dtype": str(amp_dtype),
+        "grad_scaler": scaler.is_enabled(),
         "native_bf16": use_bf16,
         "stopped_by_wall_cap": stopped_by_wall_cap,
     }

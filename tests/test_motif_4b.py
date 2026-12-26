@@ -382,3 +382,32 @@ def test_precision_helpers_and_watchdog_silence_kill():
         )
     elapsed = time.monotonic() - t0
     assert elapsed < 6.0, f"Watchdog took too long to kill hanging subprocess ({elapsed:.2f}s)"
+
+
+def test_qwen35_train_dtype_and_finite_grad_guard():
+    import torch
+    from motif_4b.precision import check_finite_grad_norm, resolve_qwen35_train_dtype
+
+    dtype, use_scaler = resolve_qwen35_train_dtype()
+    assert use_scaler is False
+    if torch.cuda.is_available():
+        assert dtype is torch.bfloat16
+    else:
+        assert dtype is torch.float32
+
+    # Finite grad norm resets streak cleanly
+    assert check_finite_grad_norm(0.315, 0, step=1, stage="sft", max_streak=2) == 0
+    assert check_finite_grad_norm(1.2, 1, step=2, stage="sft", max_streak=2) == 0
+
+    # First non-finite increments streak without raising
+    s1 = check_finite_grad_norm(float("nan"), 0, step=3, stage="sft", max_streak=2)
+    assert s1 == 1
+
+    # Finite after 1 NaN resets streak so a later isolated Inf does not abort
+    assert check_finite_grad_norm(0.5, s1, step=4, stage="sft", max_streak=2) == 0
+    s_inf = check_finite_grad_norm(float("inf"), 0, step=5, stage="opsd", max_streak=2)
+    assert s_inf == 1
+
+    # Second consecutive non-finite MUST raise RuntimeError immediately
+    with pytest.raises(RuntimeError, match="Non-finite opsd grad_norm.*step 6"):
+        check_finite_grad_norm(float("nan"), s_inf, step=6, stage="opsd", max_streak=2)
