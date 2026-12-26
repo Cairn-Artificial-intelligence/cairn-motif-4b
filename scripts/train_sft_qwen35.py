@@ -360,13 +360,12 @@ def main() -> int:
             }
             mf.write(json.dumps(rec_m) + "\n")
             mf.flush()
-            if step == 1 or step % 5 == 0 or step == args.max_steps:
-                gnorm_str = f"{gnorm:.3f}" if grad_applied else str(gnorm)
-                print(
-                    f"[sft {step:04d}/{args.max_steps:04d}] loss={acc_loss:.4f} lr={lr_now:.2e} "
-                    f"gnorm={gnorm_str} applied={grad_applied} toks={tok_count} vram={peak_mb:.0f}MB t={rec_m['elapsed_sec']:.1f}s",
-                    flush=True,
-                )
+            gnorm_str = f"{gnorm:.3f}" if grad_applied else str(gnorm)
+            print(
+                f"[sft {step:04d}/{args.max_steps:04d}] loss={acc_loss:.4f} lr={lr_now:.2e} "
+                f"gnorm={gnorm_str} applied={grad_applied} toks={tok_count} vram={peak_mb:.0f}MB t={rec_m['elapsed_sec']:.1f}s",
+                flush=True,
+            )
 
             if step % args.save_every == 0 or step == args.max_steps:
                 ckpt = out_dir / f"adapter_step_{step:04d}"
