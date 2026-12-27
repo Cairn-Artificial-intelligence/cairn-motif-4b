@@ -1,6 +1,6 @@
 # `CAIRN-TR-2026-05`: `Motif-4B` Thinking (`Qwen/Qwen3.5-4B` + 75/25 Frontier `<think>` SFT + `OPSD`)
 
-> **Status:** Kaggle `2×T4` production run **`matthewaiml/cairn-motif-4b-v2` COMPLETE** (`21,536.9s` = `5.98h`, `100/100` SFT + `20/20` OPSD steps, `0` skipped grads, `4/6 = 66.7%` formal / **`5/6 = 83.3%` audited true pass** vs Base `2/6 = 33.3%`). Both LoRA tarballs backed up locally (`232.6 MiB` each) and ready for Stage 3 GGUF `Q4_K_M` export + `RTX 3050m 4 GB` / `cairn-motif-ui` verification.  
+> **Status:** Kaggle `2×T4` production run **`matthewaiml/cairn-motif-4b-v2` COMPLETE** (`21,536.9s` = `5.98h`, `100/100` SFT + `20/20` OPSD steps, `0` skipped grads) and **Stage 3 Local `RTX 3050m 4 GB` `Q4_K_M` Exam COMPLETE** (`0.00h` GPU quota export, `6/6` Tokenization Parity). **Honest Verdict: `NO-GO` for flagship Hugging Face release** — cured Qwen3.5-4B overthinking (`−40.1%` UI tokens, **`2.24×` Raw UI reward `0.2250 → 0.5042`**, **`+R1 0.5917` #1** vs Base & Gemma-4-E2B; `−44.7%` Russian chat tokens, `0/6` truncations), **but** thinking-only training regressed `--reasoning off` blind Rust (`MultiPL-E 60.0% → 43.3%`, `Cairn Systems 19.1% → 9.5%`) and left Russian identity (`Motif Artificial Intelligence`) & `Q4_K_M` long-thinking `4096`-tok cutoff unresolved. Retained locally as a verified milestone/ablation while pivoting to browser-in-the-loop `Motif-UI-4B` RLVR + GPU grants.  
 > **Organization:** [Cairn Artificial Intelligence](https://cairnlab.cv) · **License:** Apache-2.0  
 > **Motivating Post-Mortem:** [`CAIRN-TR-2026-03B`](https://huggingface.co/CairnLab/motif-rust-3b/blob/main/POSTMORTEM_PAPER.md)
 
@@ -96,4 +96,38 @@
 
 ### 5.3 Honest Caveats & Next Steps
 1. **Identity negation regex & RU identity spelling:** `eval_suite.py` / `anti_stub.py` flagged `"not created by Alibaba Cloud"` as a leak (`stub_clean=83.3%`), and `id_ru_creator` still hallucinated `OpenAI` (SFT) / `Caelum` (OPSD) — fix RU identity density in any follow-up run and add negation-aware identity matching.
-2. **Real compiler/browser verification next (NOT regex probes alone):** Merge & export `adapter_motif4b_stage2_opsd.tar.gz` and `stage1_sft` to `GGUF Q4_K_M`, run `Tokenization Parity Test`, benchmark on **`RTX 3050m 4 GB`** across **`cairn-motif-ui` (12 Chrome Playwright tasks)** and **`cairn-motif-rust` (`MultiPL-E` + `Cairn Systems`)**, then publish `CairnLab/motif-4b`.
+2. **Real compiler/browser verification completed below (Section 5.4):** Zero-GPU Kaggle CPU export + `Tokenization Parity` + full local `RTX 3050m 4 GB` `Q4_K_M` exam.
+
+### 5.4 Local `RTX 3050m 4 GB` `Q4_K_M` Exam (`cairn-motif-ui`, Rust-51, 6-Probe, Live Russian Audit)
+
+#### Export & Tokenization Parity (`0.00h` GPU Quota)
+- **Zero-GPU Export:** Private CPU-only Kaggle kernel `matthewaiml/cairn-motif-4b-v2-gguf` (`enable_gpu: false`, `882.5s` = `14.7 min`) merged `stage2_opsd` LoRA and quantized to **`motif-4b-v2-Q4_K_M.gguf`** (`2,741,248,992 B` = **`2.553 GiB`**, SHA256 `aeaadb023a178a1cb639ff624ae2be9e31bb664060ddd5b999622355c48973e3`).
+- **Tokenization Parity Test (`llama.cpp b13559` vs HF tokenizer):** **`6/6 PASS` (`all_passed=true`)** across `ru_identity`, `multiturn_code`, and `rust_lifetimes` × `enable_thinking={True, False}`.
+
+#### Apples-to-Apples `RTX 3050m 4 GB` Comparison (`Q4_K_M`, `8K Q8_0 KV`, `llama.cpp b13559 CUDA 13.5`)
+| Benchmark / Metric | `Base Qwen3.5-4B Q4_K_M` | **`Motif-4B v2 Q4_K_M`** | `Gemma-4-E2B-it Q4_K_M` | Honest Delta (`v2` vs Base) |
+|---|---:|---:|---:|---|
+| **Hardware Gate (`8K Q8_0` + Chrome)** | `3,768 MiB` · Shared Δ `205.2 MiB` (`false`) · `29.2 tok/s` | **`3,737 MiB` · Shared Δ `125.8 MiB` (`true`) · `45.0–49.2 tok/s`** | `3,412 MiB` · Shared Δ `172.7 MiB` (`false`) · `64.6 tok/s` | **`true_full_gpu=true`**, **`+54%` UI decode speed** |
+| **`cairn-motif-ui` Raw (12 Chrome Playwright)** | Reward `0.2250` · TSC/Build `33.3%` · A11y `0.0%` · `4,039` tok | **Reward `0.5042` (`2.24×`!) · TSC/Build `66.7%` · A11y `41.7%` · `2,419` tok** | Reward `0.4583` (`non-think`) / `0.2458` (`think@1024`) | **Massive win** (`−40.1%` tokens; beats Base & Gemma Raw!) |
+| **`cairn-motif-ui` `+R1` Compiler+Playwright** | Reward `0.5625` · TSC/Build `66.7%` · A11y `50.0%` · Beh `8.3%` | **Reward `0.5917` (#1!) · TSC/Build `75.0%` · A11y `66.7%` · Beh `8.3%`** | Reward `0.5042` (`non-think`) / `0.4875` (`think@1024`) | **#1 overall** (`+0.0292` vs Base, `+0.0875` vs Gemma; `0%` full Pass@1 on all 3) |
+| **6-Probe Blind Thinking (`Q4_K_M`, NO sys)** | `2/6 (33.3%)` · `think 83.3%` · `37.2 tok/s` (`392.3s`) | Formal `2/6` / **Audited `3/6 (50.0%)`** · `think 83.3%` · `47.3 tok/s` (`233.9s`) | — | Beats Base (`−40%` time), but **`QR_q = 60%` vs Kaggle FP16 `5/6`** (`flappy` & `rust_ringbuf` hit `4096` tok; `id_ru_creator` emitted `Motif Artificial Intelligence`) |
+| **Blind Rust `MultiPL-E [0..29]` (`--reasoning off`)** | **Pass@1 `60.0%`** · Comp `73.3%` (`46.1 tok/s`) | Pass@1 **`43.3%`** (`13/30`) · Comp `70.0%` · Clippy `70.0%` (`39.8 tok/s`, `85.7` tok) | **Pass@1 `86.7%`** · Comp `93.3%` (`80.0 tok/s`) | **Severe regression `−16.7 pp`** (`13 passed`, `8 test_fail`, `4 compile_timeout`, `3 type_trait` `10.0%`, `2 BC` `6.7%`) |
+| **Blind Rust `Cairn Systems (21)` (`--reasoning off`)** | **Pass@1 `19.1%`** · Comp `33.3%` · Clippy `14.3%` | Pass@1 **`9.5%`** (`2/21`) · Comp `23.8%` · Clippy `9.5%` · BC `23.8%` · TT `38.1%` (`46.9 tok/s`, `282.8` tok) | **Pass@1 `52.4%`** · Comp `61.9%` · Clippy `38.1%` | **Regression `−9.6 pp` Pass / `−9.5 pp` Compile** (`2 passed`, `8 type_trait`, `5 BC`, `3 test_fail`, `3 compile_error`; Peak `3,800 MiB`, Shared Δ `112.1 MiB`, `true_full_gpu=true`) |
+
+#### Side-by-Side Live Russian Quality Audit (6 Prompts, `--reasoning-budget 1024`, `max_tokens=1536`)
+- **Token efficiency & truncation:** `Motif-4B v2` used **`5,013` total tokens (`−44.7%` vs Base `9,067`)** with **`0/6` truncations** (vs **`2/6` hard truncations** on Base: `02_python_algo` and `04_multiturn_html` cut off mid-code).
+- **Clear wins for `Motif-4B v2`:**
+  - `04_multiturn_html` (2-turn Pomodoro + Work 25 / Break 5 + session counter): `v2` emitted a **complete, working, zero-stub single-file HTML/JS app** (`2,194` tok), whereas Base truncated mid-`<script>` (`3,072` tok).
+  - `06_ru_explanation` (why a 4 GB GPU slows 4× without OOM): `v2` gave an **accurate 4-sentence RAM-offload explanation** (`338` tok), whereas Base gave a wrong queue/waiting analogy (`1,154` tok).
+  - `01_logic_riddle`: same correct solution in `423` vs `821` tokens (`−48%`).
+- **Honest remaining flaws caught by manual reading:**
+  - `02_python_algo` (`group_anagrams` with Cyrillic + case-insensitivity): **both models failed** — Base forgot `.lower()` and truncated mid-assert; `v2` forgot `sorted(...)` and grouped identical case-insensitive strings instead of anagrams.
+  - `03_bug_fix`: `v2` returned the exact right fixed code (`range(len(nums) - k + 1)` and `acc=None`) in `627` vs `1,495` tokens, but slipped in the 1-line Russian prose description of `acc=[]` (*"создает новый список для каждого вызова"* instead of *"один и тот же"*).
+  - `05_honest_refusal`: clean refusal of fake `stdsql.async_migrate` + real `alembic.command.upgrade` snippet (`641` vs `989` tok), though `v2` appended a hallucinated Python `from flywaydb import Flyway` 3rd option.
+
+#### Final Verdict: **`NO-GO`** on Public Flagship `CairnLab/motif-4b` Release
+- **Why `NO-GO`:** While `Motif-4B v2` delivered a genuine, reproducible breakthrough on curing `Qwen3.5-4B`'s overthinking cliff (**`2.24×` Raw UI reward `0.5042`**, **`+R1 0.5917` #1**, `−44.7%` Russian chat tokens, zero HTML truncation), our **100% thinking-only, Python/JS-skewed** SFT+OPSD corpus caused a **`−16.7 pp` MultiPL-E / `−9.6 pp` Systems regression in `--reasoning off` Rust**, left **`id_ru_creator`** outputting `Motif Artificial Intelligence`, and did not fix algorithmic errors like `group_anagrams`.
+- **Actionable Lesson & Next Step:**
+  1. Keep `Motif-4B v2 Q4_K_M` locally as a verified milestone/ablation (`0` marketing spin, not uploaded to HF as a flagship model).
+  2. Never train a general hybrid model on thinking-only data without **mixed non-thinking replay (`20–30%`)** and broader EN+RU coverage (`Sampled OPD` via GPU grants: CloudRift, VK Cloud, Prime Intellect).
+  3. Spend remaining Kaggle T4 quota only on **verifiable compiler/browser RLVR** (e.g., `cairn-motif-ui` Chrome Playwright RLVR on top of `Motif-4B v2`, where the signal is already `+2.24×` Raw and `75%` `+R1` TSC!).
