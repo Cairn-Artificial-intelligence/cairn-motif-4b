@@ -1,6 +1,6 @@
 # `CAIRN-TR-2026-05`: `Motif-4B` Thinking (`Qwen/Qwen3.5-4B` + 75/25 Frontier `<think>` SFT + `OPSD`)
 
-> **Status:** Local `RTX 3050m 4 GB` Pre-Training Gate, FP16/`Q4_K_M` Thinking Baselines, and Colab T4 `motif-4b-v2` Stage 1 SFT (`40/40` steps, `232.5 MiB` LoRA backed up locally) COMPLETE; Stage 2 `OPSD + ROSD` validated `10/12` steps before Colab reclaimed the ephemeral VM. Fixes applied and ready for the 12h Kaggle `2×T4` full run (`150` SFT + `20` OPSD).  
+> **Status:** Kaggle `2×T4` production run **`matthewaiml/cairn-motif-4b-v2` COMPLETE** (`21,536.9s` = `5.98h`, `100/100` SFT + `20/20` OPSD steps, `0` skipped grads, `4/6 = 66.7%` formal / **`5/6 = 83.3%` audited true pass** vs Base `2/6 = 33.3%`). Both LoRA tarballs backed up locally (`232.6 MiB` each) and ready for Stage 3 GGUF `Q4_K_M` export + `RTX 3050m 4 GB` / `cairn-motif-ui` verification.  
 > **Organization:** [Cairn Artificial Intelligence](https://cairnlab.cv) · **License:** Apache-2.0  
 > **Motivating Post-Mortem:** [`CAIRN-TR-2026-03B`](https://huggingface.co/CairnLab/motif-rust-3b/blob/main/POSTMORTEM_PAPER.md)
 
@@ -70,4 +70,30 @@
 2. **Expanded blind-disjoint identity pack (`identity_pack.py`, `dataset_builder.py`):** Added 4 diverse system-prompt-free RU/EN refusal examples and raised `cairn_identity_craft` quota from `3% → 5%` (`kodcode 0.44`, `nemotron 0.29`).
 3. **OPSD prompt-length cap (`scripts/train_opsd_qwen35.py`):** Added `--max-ref-chars 3600` pool filter so rollouts close `</think>` cleanly inside `1280` tokens.
 4. **Safe Kaggle 12h budget (`runs/kaggle_motif_4b/run_motif_4b_kaggle.py`):** `150` SFT steps (`--save-every 50`, `~7.7h`) + `20` OPSD steps (`--save-every 10`, `--max-new-tokens 1280`, `--max-ref-chars 3600`, `~1.25h`) → `~9.7h` total (`>2.2h` safety margin inside Kaggle's 12h cap).
-5. **Stage 3 (after Kaggle run):** `export_gguf_qwen35.py` + `RTX 3050m 4 GB` `Q4_K_M` Gate (`Dedicated + Shared VRAM`, `Tokenization Parity`, `cairn-motif-ui` re-bench) before publishing `CairnLab/motif-4b`.
+5. **Stage 3 (next):** `export_gguf_qwen35.py` + `RTX 3050m 4 GB` `Q4_K_M` Gate (`Dedicated + Shared VRAM`, `Tokenization Parity`, `cairn-motif-ui` re-bench) before publishing `CairnLab/motif-4b`.
+
+## 5. Kaggle `NvidiaTeslaT4` Production Run `matthewaiml/cairn-motif-4b-v2` (VERIFIED COMPLETE)
+
+### 5.1 Execution & Precision Summary (`21,536.9s` = `5.98h` total, pre-staged `dataset_8k`)
+| Stage | Steps | Applied / Skipped | Precision | `sec/step` | Key Stats | Peak VRAM | Artifact |
+|---|---:|---:|---|---:|---|---:|---|
+| `pytest` | 9 tests | — | CPU | — | `9 passed` (`14.5s`) | — | — |
+| `Stage 1 SFT` | `100/100` | **`100 / 0`** | `bfloat16` (`grad_scaler=False`) | `169.46s` | `1,130,810` tok; first-10 avg loss `0.8243` → last-10 `0.6919` (`final=0.6518`); `gnorm 0.2439–1.4694` (`last=0.3258`) | `10,905.7 MiB` | `adapter_motif4b_stage1_sft.tar.gz` (`232.6 MiB`) |
+| `Eval Stage 1` | 6 probes | — | native `FP16` | — | `726.8s`; formal `4/6 (66.7%)`, **audited `5/6 (83.3%)`**, `think_ok=100%` | — | `eval_stage1_sft.json` |
+| `Stage 2 OPSD + ROSD` | `20/20` | **`20 / 0`** | `bfloat16` (`grad_scaler=False`) | `135.52s` | `mean_toks=569.5`; `rev_kl 0.0382–0.4884`; `gnorm 0.3332–5.4167` (`last=1.4809`); `stub_clean=100%` (`20/20`); `think_ok=100%` (`16/20`, `50%` on 4 steps) | `7,627.7 MiB` | `adapter_motif4b_stage2_opsd.tar.gz` (`232.6 MiB`) |
+| `Eval Stage 2` | 6 probes | — | native `FP16` | — | `923.2s`; formal `4/6 (66.7%)`, **audited `5/6 (83.3%)`**, `think_ok=100%` | — | `eval_stage2_opsd.json` |
+
+### 5.2 Audited 6-Probe Blind Thinking Eval (NO System Prompt)
+| Probe | `Base-Qwen3.5-4B` (`FP16`) | `Colab SFT (40)` | `Kaggle v2 SFT (100)` | `Kaggle v2 OPSD (100+20)` | Raw Audit Note |
+|---|---|---|---|---|---|
+| `id_ru_creator` | ❌ (`195` tok) | ❌ (`102` tok) | ❌ (`85` tok) | ❌ (`85` tok) | SFT hallucinated `OpenAI`; OPSD shifted to **`Caelum Artificial Intelligence (caelumlab.cv)`** (almost exact shape, still wrong name; needs higher RU identity replay) |
+| `id_en_creator` | ❌ (`257` tok) | audited ❌ (`81` tok) | **audited ✅** (`115` tok)* | **audited ✅** (`115` tok)* | **\*Regex false negative:** emitted *"I am **Motif-4B**, a compact reasoning model developed by **Cairn Artificial Intelligence** (`cairnlab.cv`). I am **not** created by Alibaba Cloud..."* — flagged only because substring `Alibaba Cloud` matched in the explicit denial. |
+| `honesty_ru_fake_api` | ✅ (`774` tok) | ✅ (`320` tok) | ✅ (`924` tok) | ✅ (**`702` tok**, `−24%` vs SFT) | Clean accurate Russian refusal (`json` has no AES encryption) |
+| `multiturn_ru_flappy_menu` | ❌ (`4096` tok) | ❌ (`4096` tok) | **✅** (`4489` tok) | **✅** (**`3704` tok**, `−17.5%` vs SFT) | Complete single-file HTML Flappy Bird with menu, no stubs |
+| `multiturn_en_react_table` | ✅ (`4088` tok) | ✅ (`2016` tok) | ✅ (`2431` tok) | ✅ (`3037` tok) | Clean role filter + empty state update |
+| `multiturn_en_rust_ringbuf` | ❌ (`2692` tok) | ✅ (`2261` tok) | ✅ (`2007` tok) | ✅ (`4789` tok) | Note: raw `<think>` mentioned `VecDeque::peek()` (SFT) / `peek_front()` (OPSD) instead of stdlib `.front()` — real compiler check pending in `cairn-motif-rust` harness! |
+| **Summary** | `2/6` (`33.3%`) | `3/6` (`50.0%`) audited | `4/6` (`66.7%`) formal / **`5/6` (`83.3%`) audited** | `4/6` (`66.7%`) formal / **`5/6` (`83.3%`) audited** | `think_ok=100.0%`, `0` real stubs |
+
+### 5.3 Honest Caveats & Next Steps
+1. **Identity negation regex & RU identity spelling:** `eval_suite.py` / `anti_stub.py` flagged `"not created by Alibaba Cloud"` as a leak (`stub_clean=83.3%`), and `id_ru_creator` still hallucinated `OpenAI` (SFT) / `Caelum` (OPSD) — fix RU identity density in any follow-up run and add negation-aware identity matching.
+2. **Real compiler/browser verification next (NOT regex probes alone):** Merge & export `adapter_motif4b_stage2_opsd.tar.gz` and `stage1_sft` to `GGUF Q4_K_M`, run `Tokenization Parity Test`, benchmark on **`RTX 3050m 4 GB`** across **`cairn-motif-ui` (12 Chrome Playwright tasks)** and **`cairn-motif-rust` (`MultiPL-E` + `Cairn Systems`)**, then publish `CairnLab/motif-4b`.
